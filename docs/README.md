@@ -146,4 +146,4 @@ quoted here as `00_Resources/` by convention.
 |---|---|
 | `00_Resources/documentation-standard.md` | The shape of this folder. |
 | `00_Resources/typography-standards.md` | The MB Type slate the font seam was built to ship. The faces never enter this repo. |
-| `00_Resources/voice-principles.md` | Tone and sentence mechanics under every customer-facing sentence. The Collector profile spec layers on top. |
+| The Notion voice page, [Write in Dom's voice or the Plateworks HD voice](https://app.notion.com/p/43e5a40cdc4281f090a6ddf52896d7c3) | Tone and sentence mechanics under every customer-facing sentence. The Collector profile spec layers on top. |
