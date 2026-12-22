@@ -209,7 +209,7 @@ the preview before any build.
 | OpenStreetMap via Overpass | `scripts/fetch_track_network.py` | ODbL. Lives only in the gitignored cache, never in a plate. Attributed on the landing page. |
 | Blender 4.2 LTS or newer | `scripts/hero_plate.py` | A separate install. Operator-only. |
 | `00_Resources/typography-standards.md` | the type roles | The MB Type slate the role seam was built to ship. The faces themselves never enter this repo. |
-| `00_Resources/voice-principles.md` | customer-facing copy | Layered under the Collector profile spec. |
+| The Notion voice page, [Write in Dom's voice or the Plateworks HD voice](https://app.notion.com/p/43e5a40cdc4281f090a6ddf52896d7c3) | customer-facing copy | Layered under the Collector profile spec. |
 | `00_Resources/documentation-standard.md` | this folder | The shape of these docs. |
 
 Nothing in this repo reads another Plateworks repo. The landing page carries no
