@@ -789,7 +789,8 @@ def test_track_key_survives_the_spec_json_round_trip():
     # the cross-edition guarantee: a track rebuilt from a serialized spec (what
     # /api/continue does) hashes identically to the freshly-parsed original, so re-dropping
     # last year's GPX onto a continued poster dedups.
-    from app.main import _track_key, REGIONS
+    from app.main import REGIONS
+    from app.upload import track_key as _track_key
     from app.ingest import Track, load_tracks
     tracks = load_tracks(_A(), REGIONS["lassen_ca"].geo)
     assert tracks

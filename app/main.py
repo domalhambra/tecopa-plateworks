@@ -12,9 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from app.geo import (crs_to_overview_px, crop_px_to_crs_window,
                      overview_px_to_crs, starter_crop)
-from app.ingest import load_tracks, scan_waypoints
-from app.density import hotspots
-from app.marks import is_mark, is_same_waypoint, within
+from app import upload as upload_mod
 from app.spec import (CompositionSpec, SpecError, FINAL_DPI, year_span)
 # the cartouche's data-credit line; an order's default spec (app/orderspec.py) takes it
 # from the same module, which never imports this one
@@ -22,7 +20,7 @@ from app.credit import CREDIT_DATASETS, credit_line  # noqa: F401
 from app import session, render, regions, blobs, jobs, logconfig, provenance, wallpaper, timelapse, solar
 from app import basecache, debug, icc, reopen
 from app import panels as panel_geo
-from app import ingest, regionbuild
+from app import regionbuild
 from app import order as order_mod, orderspec, orderstudio
 
 logconfig.setup_logging()
@@ -396,110 +394,6 @@ def _region_or_404(rid):
         raise HTTPException(404, f"Unknown region {rid!r}")
     return _ready_or_503(REGIONS[rid])
 
-def _load_all(payloads, region, stats=None):
-    """Parse every uploaded file into tracks for one region; skip unparseable ones
-    rather than 500 the batch (matches the per-file tolerance the UI relies on).
-    `stats` (optional) accumulates ingest counters (dropped_points) -- per file, so a
-    file that fails to parse mid-way contributes nothing (it isn't on the poster)."""
-    out = []
-    for data, fn in payloads:
-        s = {} if stats is not None else None
-        try:
-            out += load_tracks(data, region.geo, filename=fn, stats=s)  # GPX/KML/KMZ
-        except Exception:
-            continue
-        if stats is not None:
-            for k, v in s.items():
-                stats[k] = stats.get(k, 0) + v
-    return out
-
-def _count_in_bounds(tracks, region):
-    b = region.cfg["bounds"]
-    n = 0
-    for t in tracks:
-        c = t.coords
-        n += int(((c[:, 0] >= b[0]) & (c[:, 0] <= b[2]) &
-                  (c[:, 1] >= b[1]) & (c[:, 1] <= b[3])).sum())
-    return n
-
-def _journeys_outside_plate(tracks, region):
-    """How many tracks have ANY vertex outside the plate's bounds rect -- those
-    journeys render truncated at the plate edge, and the wizard says so instead of
-    letting the poster silently disagree with "everywhere you've been". Same
-    vectorized 4-way compare as _count_in_bounds, inverted per track."""
-    b = region.cfg["bounds"]
-    n = 0
-    for t in tracks:
-        c = t.coords
-        n += int(((c[:, 0] < b[0]) | (c[:, 0] > b[2]) |
-                  (c[:, 1] < b[1]) | (c[:, 1] > b[3])).any())
-    return n
-
-def _best_region(payloads, stats=None):
-    """The region holding the most track points (None if the tracks land nowhere).
-    Only the WINNER's parse feeds `stats` -- the losing detection parses are probes
-    against the wrong projection and would inflate the counters with drops the
-    session never sees."""
-    best, best_tracks, best_n, best_stats = None, [], 0, None
-    for r in REGIONS.values():
-        s = {} if stats is not None else None
-        tracks = _load_all(payloads, r, stats=s)
-        n = _count_in_bounds(tracks, r)
-        if n > best_n:
-            best, best_tracks, best_n, best_stats = r, tracks, n, s
-    if stats is not None and best_stats:
-        for k, v in best_stats.items():
-            stats[k] = stats.get(k, 0) + v
-    if best is not None:
-        _ready_or_503(best)      # only the winner is gated: losers are never painted
-    return best, best_tracks
-
-
-def _resolve_region(payloads, session_id, region_id, stats=None):
-    """Decide which region an upload belongs to and return (region, parsed_tracks).
-    Order: an existing session is already bound; else an explicit region_id (with
-    cross-region auto-recovery if the tracks don't fall in it); else the sole region;
-    else auto-detect the region holding the most track points. EVERY branch enforces
-    the in-bounds check -- the session and single-region paths used to skip it, so
-    out-of-region tracks accumulated silently instead of a clean 422. `stats` only
-    ever receives the parse whose tracks are RETURNED (the one the session keeps)."""
-    if session_id and session.has(session_id):
-        region = _region_or_404(session.get(session_id)["region_id"])
-        tracks = _load_all(payloads, region, stats=stats)
-        if tracks and _count_in_bounds(tracks, region) == 0:
-            raise HTTPException(
-                422, f"Tracks don't fall within this session's region ({region.name})")
-        return region, tracks
-    if region_id:
-        region = _region_or_404(region_id)
-        # parse into a LOCAL stats dict: if auto-recovery switches regions below,
-        # this parse's drops belong to the wrong projection and must not leak.
-        own = {} if stats is not None else None
-        tracks = _load_all(payloads, region, stats=own)
-        # Auto-recovery: the operator pre-picked a region, but if the tracks land
-        # nowhere inside it and another built region actually holds them, switch --
-        # a forgiving "you dropped the wrong region's tracks" fix (v1.2).
-        if _count_in_bounds(tracks, region) == 0:
-            alt, alt_tracks = _best_region(payloads, stats=stats)
-            if alt is not None:
-                return alt, alt_tracks
-            # tracks land in NO built region -> clean 422 (same as auto-detect),
-            # rather than rendering a garbage poster for out-of-bounds tracks.
-            raise HTTPException(422, "Tracks don't fall within any available region")
-        if stats is not None:                        # kept this parse -> merge
-            for k, v in own.items():
-                stats[k] = stats.get(k, 0) + v
-        return region, tracks
-    if len(REGIONS) == 1:
-        region = _ready_or_503(next(iter(REGIONS.values())))
-        tracks = _load_all(payloads, region, stats=stats)
-        if tracks and _count_in_bounds(tracks, region) == 0:
-            raise HTTPException(422, "Tracks don't fall within any available region")
-        return region, tracks
-    best, best_tracks = _best_region(payloads, stats=stats)
-    if best is None:
-        raise HTTPException(422, "Tracks don't fall within any available region")
-    return best, best_tracks
 
 @app.get("/readyz")
 async def readyz():
@@ -517,89 +411,13 @@ async def list_regions():
     """The region-picker gallery: every built region, lightweight metadata only."""
     return [r.meta() for r in REGIONS.values()]
 
-# Track-upload caps (red-team): photos and KMZ contents were capped in the V1-6 pass
-# but raw GPX/KML uploads were not -- one huge file ballooned RSS before any parsing.
+# Track-upload caps: bound raw GPX/KML bytes before parsing.
 TRACK_FILE_MAX_BYTES = 64 * 1024 * 1024
 TRACK_BATCH_MAX_BYTES = 256 * 1024 * 1024
 
-# nearest-hotspot radius when carrying annotations across a recompute; matches
-# density.hotspots' min_spacing_m, so "nearest" is unambiguous within one spacing.
-ANNOTATION_CARRY_M = 6000.0
-# a waypoint within this of a density spot replaces it. Within app.marks.WAYPOINT_SAME_M of
-# another waypoint it is the same waypoint twice (a re-export carries last year's pins again).
-WAYPOINT_DEDUP_M = 400.0
 
-def _carry_annotations(old_spots, new_spots):
-    """Recomputing hotspots must never destroy operator work: transfer each annotated
-    old hotspot's label/icon/photo onto the nearest recomputed hotspot (within one
-    hotspot spacing); if none is near or the near one is already annotated, keep the
-    old annotated spot itself. Before this, adding one more day's GPX to a session
-    silently wiped every label, icon, and pinned photo (red-team, high).
-
-    A waypoint (`mark: true`) is never carried by transfer: it stays exactly where it
-    was, label or not, so a new track cannot move it or hand its name to a density spot.
-    A recomputed density spot within WAYPOINT_DEDUP_M of one is dropped, as the waypoint
-    replaced it when it arrived (the same density peak comes back on every recompute)."""
-    keys = ("label", "icon", "photo")
-    old_marks = [o for o in old_spots if o.get("mark") is True]
-    out = [dict(s) for s in new_spots
-           if is_mark(s) or not any(within(s, m, WAYPOINT_DEDUP_M) for m in old_marks)]
-    for old in old_spots:
-        if old.get("mark") is True or not any(old.get(k) for k in keys):
-            continue
-        best, best_d = None, None
-        for s in out:
-            d = ((s["x"] - old["x"]) ** 2 + (s["y"] - old["y"]) ** 2) ** 0.5
-            if best is None or d < best_d:
-                best, best_d = s, d
-        if (best is not None and best_d <= ANNOTATION_CARRY_M
-                and not any(best.get(k) for k in keys)):
-            for k in keys:
-                if old.get(k):
-                    best[k] = old[k]
-        else:
-            out.append(dict(old))          # keep the annotated spot verbatim
-    out.extend(dict(m) for m in old_marks)
-    return out
-
-def _track_key(t) -> str:
-    """A content hash identifying one recording: its day plus its (N,2) float64
-    coordinates. The ingest pipeline (parse -> reproject -> simplify) is deterministic,
-    day is a normalized ISO date string (or None), and coords round-trip float64
-    losslessly through the spec/manifest JSON -- so the SAME recording hashes identically
-    whether it arrives in a fresh file or is rebuilt from a continued poster. The DAY is
-    part of the key on purpose: re-walking the same trail on another day is a distinct
-    journey that must still earn its worn-path weight, while a re-exported copy of one
-    recording (same day, same track) dedups. Distinct recordings of a trail on the same
-    day differ in coords anyway (GPS noise), so they are never wrongly merged."""
-    import numpy as np
-    a = np.ascontiguousarray(t.coords, dtype=np.float64)
-    return hashlib.sha256(str(t.day or "").encode() + b"|" + a.tobytes()).hexdigest()
-
-def _dedup_new_tracks(existing, parsed):
-    """Drop any parsed track whose geometry already backs the poster (or repeats earlier
-    in this same batch), keyed by _track_key. Returns (kept, skipped_count). The
-    track-level twin of the file-level (sha256-of-bytes) dedup in upload(): a re-exported
-    folder that overlaps last year's tracks is a DIFFERENT file -- file-dedup can't catch
-    it -- but its already-present tracks must not double-count into the worn-width pass.
-    First occurrence of a geometry always wins, so this only ever drops true repeats."""
-    seen = {_track_key(t) for t in existing}
-    kept, skipped = [], 0
-    for t in parsed:
-        k = _track_key(t)
-        if k in seen:
-            skipped += 1
-            continue
-        seen.add(k)
-        kept.append(t)
-    return kept, skipped
-
-@app.post("/api/upload")
-async def upload(files: List[UploadFile] = File(...),
-                 session_id: Optional[str] = Form(None),
-                 region_id: Optional[str] = Form(None)):
-    _sweep_uploads()                        # opportunistic eviction of stale photo dirs
-    payloads = []
+async def _read_track_uploads(files: List[UploadFile]) -> list[upload_mod.Payload]:
+    payloads: list[upload_mod.Payload] = []
     total = 0
     for f in files:
         data = await f.read()
@@ -607,144 +425,50 @@ async def upload(files: List[UploadFile] = File(...),
         if len(data) > TRACK_FILE_MAX_BYTES or total > TRACK_BATCH_MAX_BYTES:
             raise HTTPException(422, "Track upload exceeds the size limit")
         payloads.append((data, f.filename))
-    # living-editions dedup: skip any file whose bytes already back this poster (its
-    # sha256 is already a source). Re-dropping last year's GPX -- the natural yearly
-    # ritual when continuing a poster -- must not double-count journeys (which would
-    # thicken the worn-width pass) or bloat the source list. Also collapses a file
-    # dropped twice in one batch. The first occurrence of a hash is always kept, so
-    # this can only empty `payloads` when every file already backs an existing session.
-    existing = session.get(session_id) if (session_id and session.has(session_id)) else None
-    seen_sha = {s.get("sha256") for s in (existing.get("sources", []) if existing else [])}
-    kept, skipped_dupes = [], []
-    for data, fn in payloads:
-        h = hashlib.sha256(data).hexdigest()
-        if h in seen_sha:
-            skipped_dupes.append(fn or "track.gpx")
-            continue
-        seen_sha.add(h)
-        kept.append((data, fn))
-    payloads = kept
-    # loud boundaries: count what ingest drops (non-finite reprojection) for THIS
-    # request's kept files, so the wizard can say it instead of the void swallowing it.
-    stats = {}
-    region, parsed = _resolve_region(payloads, session_id, region_id, stats=stats)
-    # recovery = the operator's explicit region was overridden because the tracks
-    # actually belong to a different built region (not a plain auto-detect).
-    recovered = bool(region_id and region.id != region_id
-                     and not (session_id and session.has(session_id)))
-    # source-file hashes for the self-describing manifest (accumulate with the tracks).
-    new_sources = [provenance.source_entry(data, fn) for data, fn in payloads]
-    old_spots, old_sources = [], []
-    if session_id and session.has(session_id):
-        st = session.get(session_id)
-        # track-level dedup: a re-exported folder (new file bytes, so file-dedup missed
-        # it) that overlaps tracks already on the poster must not re-add them.
-        new, skipped_track_dupes = _dedup_new_tracks(st["tracks"], parsed)
-        tracks = st["tracks"] + new                                    # accumulate
-        old_spots = st["hotspots"]
-        old_sources = st.get("sources", [])
+    return payloads
+
+
+@app.post("/api/upload")
+async def upload(files: List[UploadFile] = File(...),
+                 session_id: Optional[str] = Form(None),
+                 region_id: Optional[str] = Form(None)):
+    _sweep_uploads()
+    payloads = await _read_track_uploads(files)
+    existing = session.get(session_id) if session.has(session_id) else None
+    match upload_mod.ingest_upload(existing, payloads, REGIONS, region_id=region_id):
+        case upload_mod.NoPlate(status, detail):
+            raise HTTPException(status, detail)
+        case upload_mod.UnreadyPlate(region):
+            _ready_or_503(region)
+        case upload_mod.Merged() as m:
+            pass
+    region = m.region
+    if existing is None:
+        sid = session.create({"tracks": m.tracks, "hotspots": m.hotspots,
+                              "region_id": region.id, "sources": m.sources})
+    else:
         sid = session_id
-    else:
-        # a fresh session still dedups WITHIN the batch (the same track dropped twice,
-        # or a folder that carries a duplicate).
-        new, skipped_track_dupes = _dedup_new_tracks([], parsed)
-        tracks, sid = new, None
-    if not tracks:
-        raise HTTPException(400, "No usable tracks in file(s)")
-    spots = _carry_annotations(old_spots,
-                               hotspots(tracks, region_bounds=region.cfg["bounds"]))
-    # GPX <wpt> / KML placemark POIs (v1.9): explicit named pins, merged into the marker
-    # layer beside the visit-density hotspots. A parse failure never fails the upload.
-    wpts, waypoints_left_out = [], 0
-    for data, fn in payloads:
-        try:
-            scan = scan_waypoints(data, region.geo, fn)
-        except Exception:
-            continue
-        wpts.extend(scan.spots)
-        waypoints_left_out += scan.over_cap
-    spots = _merge_waypoints(spots, wpts)
-    sources = old_sources + new_sources
-    if sid is None:
-        sid = session.create({"tracks": tracks, "hotspots": spots,
-                              "region_id": region.id, "sources": sources})
-    else:
-        # invalidate any stamped spec ONLY when the track set actually changed: a
-        # re-drop of files/tracks already on the poster (`new` empty after both dedup
-        # passes) is a no-op that must not force a needless re-proof. A real addition
-        # re-gates "approve a proof first" so /api/final can't render a stale subset.
-        kw = dict(tracks=tracks, hotspots=spots, sources=sources)
-        if new:
+        kw = dict(tracks=m.tracks, hotspots=m.hotspots, sources=m.sources)
+        if m.changed:
             kw["spec"] = None
         session.update(sid, **kw)
-    # project to overview pixels for the aim canvas; carry any marker metadata so
-    # the editor can show current label/icon/photo state after a reload.
-    tpx = [[crs_to_overview_px(region.geo, x, y) for x, y in t.coords] for t in tracks]
-    hpx = [{"px": crs_to_overview_px(region.geo, s["x"], s["y"]), "weight": s["weight"],
-            "label": s.get("label", ""), "icon": s.get("icon", ""),
-            "photo": bool(s.get("photo"))} for s in spots]
-    # a floor-safe default crop for the Frame step (default print size 17x22); the
-    # client re-fits it in place when the operator changes the print size.
+    tpx = [[crs_to_overview_px(region.geo, x, y) for x, y in t.coords] for t in m.tracks]
     start = starter_crop(region.geo, tpx, 17, 22,
                          native_resolution_m=region.cfg["native_resolution_m"])
     log.info("event=upload session=%s region=%s tracks=%d hotspots=%d recovered=%s",
-             sid, region.id, len(tracks), len(spots), recovered)
+             sid, region.id, len(m.tracks), len(m.hotspots), m.recovered)
     return {"session": sid, "region": region.id, "name": region.name,
             "overview": f"/regions/{region.id}/overview.png",
             "overview_size": region.cfg["overview_size"], "tracks": tpx,
-            # per-track day index (journey grouping) -- additive; lets the client read
-            # the year/day span for the social caption helper without a spec.
-            "track_days": [t.day for t in tracks],
-            "hotspots": hpx, "starter_crop": list(start), "recovered": recovered,
-            "skipped_duplicates": skipped_dupes,
-            "skipped_duplicate_tracks": skipped_track_dupes,
-            # loud boundaries: this request's non-finite reprojection drops, and how
-            # many of the SESSION's journeys (the poster shows all of them) extend
-            # past the plate's bounds -- named and counted, never silent.
-            "dropped_points": int(stats.get("dropped_points", 0)),
-            "journeys_outside_plate": _journeys_outside_plate(tracks, region),
-            # waypoints are real marks: the ones a file carried past MAX_WAYPOINTS (this
-            # request) and the ones now on the session outside the plate, both counted.
-            "waypoints_left_out": waypoints_left_out,
-            "waypoints_off_plate": _waypoints_off_plate(spots, region),
-            # Journey Light availability (v1.9): the wizard enables the toggle + defaults
-            # the time-of-day scrubber from this. None when no track carries a timestamp.
-            "journey_light": _journey_light_meta(tracks),
-            # the print resolution the FINAL renders at: served so the client's zoom-
-            # floor math keys on the server's truth instead of a hardcoded 300
-            # (red-team 2026-07-17 -- the one dpi the client used to assume).
-            "final_dpi": FINAL_DPI}
+            "track_days": [t.day for t in m.tracks],
+            "hotspots": reopen.hotspots_px(region, m.hotspots), "starter_crop": list(start),
+            "recovered": m.recovered, "skipped_duplicates": m.skipped_files,
+            "skipped_duplicate_tracks": m.skipped_tracks, "dropped_points": m.dropped_points,
+            "journeys_outside_plate": upload_mod.journeys_outside_plate(m.tracks, region),
+            "waypoints_left_out": m.waypoints_left_out,
+            "waypoints_off_plate": upload_mod.waypoints_off_plate(m.hotspots, region),
+            "journey_light": upload_mod.journey_light_meta(m.tracks), "final_dpi": FINAL_DPI}
 
-def _merge_waypoints(spots, waypoints):
-    """Add every waypoint to the marker layer. A waypoint is a real mark, so it is never
-    dropped for a machine-made one: it replaces any density spot within WAYPOINT_DEDUP_M
-    (so a marked point and the visit-density peak on it don't double up), and keeps a
-    named or photo spot there. Two waypoints close together both stay, except one within
-    WAYPOINT_SAME_M of another, which is the same waypoint arriving twice."""
-    out = list(spots)
-    for w in waypoints:
-        if is_same_waypoint(w, out):
-            continue
-        out = [s for s in out if is_mark(s) or not within(w, s, WAYPOINT_DEDUP_M)]
-        out.append(w)
-    return out
-
-def _waypoints_off_plate(spots, region):
-    """How many waypoints sit outside the plate's bounds rect. They stay on the session
-    but are counted, never silent;
-    the same compare as _journeys_outside_plate."""
-    b = region.cfg["bounds"]
-    return sum(1 for s in spots if s.get("mark") is True
-               and not (b[0] <= s["x"] <= b[2] and b[1] <= s["y"] <= b[3]))
-
-def _journey_light_meta(tracks):
-    """The upload/continue response's journey_light block, or None when no track is
-    timestamped (Journey Light then stays disabled in the wizard)."""
-    anchor = solar.track_anchor(tracks)
-    if anchor is None:
-        return {"available": False}
-    js = solar.journey_sun(anchor)
-    return {"available": True, "date": anchor["days"][-1], "sun": js}
 
 VALID_ICONS = {"", "dot", "peak", "camp", "water", "flag", "camera", "star"}
 # env-overridable so the test harness never writes into the operator's live dir
@@ -757,36 +481,15 @@ def _sweep_uploads(ttl_seconds=TTL_SECONDS, root=UPLOADS_DIR):
 
 @app.post("/api/regions/plan")
 async def region_plan(files: List[UploadFile] = File(...)):
-    """The cost card behind 'no plate covers these tracks': derive a padded bbox +
-    UTM zone from the raw lon/lat extent, run region_prep's planner (pure logic --
-    no fetch stack), and return an honest estimate plus a name prefill. Never
-    fetches anything; never writes anything."""
-    import region_prep
-    payloads, total = [], 0
-    for f in files:
-        data = await f.read()
-        total += len(data)
-        if len(data) > TRACK_FILE_MAX_BYTES or total > TRACK_BATCH_MAX_BYTES:
-            raise HTTPException(422, "Track upload exceeds the size limit")
-        payloads.append((data, f.filename))
-    ext = ingest.lonlat_extent(payloads)
-    if ext["bbox"] is None:
+    """Derive a padded bbox, UTM zone and build estimate from raw tracks."""
+    payloads = await _read_track_uploads(files)
+    resp = upload_mod.plan_region(
+        payloads, REGIONS.keys(), prep_ready=os.path.exists(PREP_PYTHON),
+    )
+    if resp is None:
         raise HTTPException(422, "No track points found in the dropped files")
-    bbox = regionbuild.derive_bbox(*ext["bbox"])
-    covered = regionbuild.bbox_covered(bbox)
-    epsg = regionbuild.utm_epsg(bbox)
-    resp = {"us_covered": covered, "bbox": list(bbox), "epsg": epsg,
-            "name_prefill": ext["name"],
-            "id": regionbuild.unique_id(
-                regionbuild.slugify(ext["name"]), REGIONS.keys()),
-            "prep_ready": os.path.exists(PREP_PYTHON)}
-    if covered:
-        plan = region_prep.plan_build(bbox, f"EPSG:{epsg}")
-        resp.update(resolution_m=plan["resolution_m"], grid=list(plan["grid"]),
-                    grid_mpx=round(plan["grid_mpx"], 1),
-                    est_dem_mb=round(plan["est_dem_mb"], 1),
-                    n_slices=plan["n_slices"], over_budget=plan["over_budget"])
-    log.info("event=region.plan covered=%s epsg=%s id=%s", covered, epsg, resp["id"])
+    log.info("event=region.plan covered=%s epsg=%s id=%s",
+             resp["us_covered"], resp["epsg"], resp["id"])
     return resp
 
 

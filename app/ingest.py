@@ -295,7 +295,7 @@ def _waypoint_hotspot(region, lon, lat, name, sym):
     # weight seeds the marker's presence; waypoints are explicit, so give them a solid
     # (but not dominating) default so they read as pins in the marker layer.
     # `mark` says a person put this here on purpose, whether or not they named it
-    # (app.marks.is_mark); a machine-made density spot never carries it.
+    # (app.upload.is_mark); a machine-made density spot never carries it.
     return {"x": float(x), "y": float(y), "weight": 3,
             "label": label, "icon": _sym_to_icon(sym), "mark": True}
 
