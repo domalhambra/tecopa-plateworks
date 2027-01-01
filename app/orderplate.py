@@ -1,338 +1,206 @@
 # app/orderplate.py
-"""Plate planning for one customer order (order pipeline spec, sections 2 and 3).
-
-Frame the tracks "nestled", size the plate around the frame, and choose the DEM grid
-and the 3DEP layer so the print is sharp without building terrain it cannot show.
-Pure logic: pyproj and math only. The coverage query and the build itself run in
-.venv-prep as subprocesses (app/orderprep.py)."""
+"""Pure plate planning for one order: nestled framing, projection, 3DEP grid choice,
+band framing, and curated plate reuse."""
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 from pyproj import Transformer
 
 from app.regionbuild import utm_epsg
-from app.spec import MAX_UPSAMPLE
+from app.spec import MAX_UPSAMPLE as MAX_UPSAMPLE
+
+type Box = tuple[float, float, float, float]
 
 DPI = 300
-NESTLE_FILL = 0.60        # tracks span this share of the frame, on the side they fill more
-FILL_WARN = 0.40          # below this the tracks no longer read as nestled
-PLATE_MARGIN = 0.10       # the plate is the frame grown by this share on every side
-PLATE_PAD_M = 1000.0      # extra ground under region_prep's 500 m grid inset
-MIN_FRAME_M = 2000.0      # a walk round the block still gets a 2 km frame
+NESTLE_FILL = 0.60
+FILL_WARN = 0.40
+PLATE_MARGIN = 0.10
+PLATE_PAD_M = 1000.0
+MIN_FRAME_M = 2000.0
 ALBERS_EPSG = 5070
 ALBERS_ABOVE_M = 600_000.0
-COVERAGE_TOLERANCE = 0.005   # a layer counts only if it covers everything the best
-                              # layer covers, within 0.5%: ocean and foreign ground
-                              # count against no layer
-US_SHARE_MIN = 0.5        # below this, the plate is mostly outside US elevation data
-STATIC_LAYERS_M = (10, 30, 60)   # py3dep's fast static tiles
-# A covered static layer serves needs up to this multiple of its own cell before
-# choose_grid falls back to the dynamic service; see choose_grid's docstring.
+COVERAGE_TOLERANCE = 0.005
+US_SHARE_MIN = 0.5
+STATIC_LAYERS_M = (10, 30, 60)
 STATIC_SPAN = 2.0
-# Below 10 m the grid is fetched from the 3DEP dynamic service, which resamples the
-# finest source it holds. Plan Task 1 measured whether that is real lidar detail.
 USE_DYNAMIC_FINE = True
-CONUS = (-125.5, 24.3, -66.8, 49.5)
+CONUS: Box = (-125.5, 24.3, -66.8, 49.5)
 
 
 class PlateError(ValueError):
-    """An order's plate cannot be planned or built. The message is for Dom."""
+    """An order's plate cannot be planned or built."""
 
 
 class CoverageError(PlateError):
-    """The 3DEP index could not be read: the query failed or printed no result. This
-    says nothing about the terrain, so the preview must not read it as "this size is
-    refused". Every `except PlateError` still catches it."""
+    """The 3DEP index query failed or printed no result."""
 
 
-def conus_covered(bbox) -> bool:
+def conus_covered(bbox: Box) -> bool:
     w, s, e, n = bbox
     return w >= CONUS[0] and s >= CONUS[1] and e <= CONUS[2] and n <= CONUS[3]
 
 
-def _ring(bbox, n=41):
-    """Points along all four edges: edges curve under projection, corners don't bound."""
+def _transform_bbox(bbox: Box, src: str, dst: str) -> Box:
+    """Sample all four edges before projecting: edges curve, so corners alone do not bound."""
     w, s, e, nn = bbox
-    t = [i / (n - 1) for i in range(n)]
-    xs = [w + f * (e - w) for f in t] * 2 + [w] * n + [e] * n
-    ys = [s] * n + [nn] * n + [s + f * (nn - s) for f in t] * 2
-    return xs, ys
+    t = [i / 40 for i in range(41)]
+    xs = [w + f * (e - w) for f in t] * 2 + [w] * 41 + [e] * 41
+    ys = [s] * 41 + [nn] * 41 + [s + f * (nn - s) for f in t] * 2
+    ox, oy = Transformer.from_crs(src, dst, always_xy=True).transform(xs, ys)
+    return (float(min(ox)), float(min(oy)), float(max(ox)), float(max(oy)))
 
 
-def project_bbox(bbox_lonlat, epsg) -> tuple:
-    fwd = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-    xs, ys = fwd.transform(*_ring(bbox_lonlat))
-    return (min(xs), min(ys), max(xs), max(ys))
+def project_bbox(bbox_lonlat: Box, epsg: int) -> Box:
+    return _transform_bbox(bbox_lonlat, "EPSG:4326", f"EPSG:{epsg}")
 
 
-def to_lonlat_bbox(bounds_m, epsg, pad_m=0.0) -> tuple:
-    minx, miny, maxx, maxy = bounds_m
-    padded = (minx - pad_m, miny - pad_m, maxx + pad_m, maxy + pad_m)
-    inv = Transformer.from_crs(f"EPSG:{epsg}", "EPSG:4326", always_xy=True)
-    lons, lats = inv.transform(*_ring(padded))
-    return (min(lons), min(lats), max(lons), max(lats))
+def to_lonlat_bbox(bounds_m: Box, epsg: int, pad_m: float = 0.0) -> Box:
+    x0, y0, x1, y1 = bounds_m
+    return _transform_bbox((x0 - pad_m, y0 - pad_m, x1 + pad_m, y1 + pad_m),
+                           f"EPSG:{epsg}", "EPSG:4326")
 
 
-def _centred(cx, cy, w, h) -> tuple:
+def _centred(cx: float, cy: float, w: float, h: float) -> Box:
     return (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
 
 
-def nestled_frame(track_bounds_m, aspect, fill=NESTLE_FILL) -> tuple:
-    """A frame centred on the tracks, `aspect` (width / height), in which the tracks
-    span `fill` of the frame on the side they fill more."""
+def nestled_frame(track_bounds_m: Box, aspect: float, fill: float = NESTLE_FILL) -> Box:
     minx, miny, maxx, maxy = track_bounds_m
     w = max((maxx - minx) / fill, (maxy - miny) / fill * aspect, MIN_FRAME_M)
     return _centred((minx + maxx) / 2.0, (miny + maxy) / 2.0, w, w / aspect)
 
 
-def track_fill(track_bounds_m, frame) -> float:
-    tw = track_bounds_m[2] - track_bounds_m[0]
-    th = track_bounds_m[3] - track_bounds_m[1]
-    return max(tw / (frame[2] - frame[0]), th / (frame[3] - frame[1]))
+def track_shares(track_bounds_m: Box, frame: Box) -> tuple[float, float]:
+    return ((track_bounds_m[2] - track_bounds_m[0]) / (frame[2] - frame[0]),
+            (track_bounds_m[3] - track_bounds_m[1]) / (frame[3] - frame[1]))
 
 
-def track_shares(track_bounds_m, frame) -> tuple:
-    """(width share, height share): how much of the frame the tracks' box spans on
-    each side. track_fill is the larger of the two."""
-    tw = track_bounds_m[2] - track_bounds_m[0]
-    th = track_bounds_m[3] - track_bounds_m[1]
-    return (tw / (frame[2] - frame[0]), th / (frame[3] - frame[1]))
+def track_fill(track_bounds_m: Box, frame: Box) -> float:
+    return max(track_shares(track_bounds_m, frame))
 
 
-def order_epsg(bbox, aspect) -> int:
-    """The UTM zone of the tracks' centre, unless the print's own nestled frame is
-    wider than 600 km, in which case CONUS Albers.
-
-    The 600 km line is drawn on the frame that will actually be built, in a
-    provisional UTM, not on a straight-line estimate of the tracks: a tall narrow
-    track can need Albers in landscape while staying UTM in portrait, and a track
-    under 600 km wide can still open out past it once nestled to fill the frame."""
-    utm = utm_epsg(bbox)
+def order_epsg(bbox: Box, aspect: float) -> int:
+    """UTM zone of the tracks' centre, or CONUS Albers when the nestled frame exceeds 600 km."""
+    utm = int(utm_epsg(bbox))
     frame = nestled_frame(project_bbox(bbox, utm), aspect)
     return ALBERS_EPSG if (frame[2] - frame[0]) > ALBERS_ABOVE_M else utm
 
 
-def widen_frame(frame, width_m) -> tuple:
-    """The same centre and aspect, `width_m` wide. Never shrinks."""
+def widen_frame(frame: Box, width_m: float) -> Box:
     w0, h0 = frame[2] - frame[0], frame[3] - frame[1]
     if width_m <= w0:
-        return tuple(frame)
+        return frame
     return _centred((frame[0] + frame[2]) / 2.0, (frame[1] + frame[3]) / 2.0,
                     width_m, width_m * h0 / w0)
 
 
-def plate_bounds(frame, margin=PLATE_MARGIN) -> tuple:
+def plate_bounds(frame: Box, margin: float = PLATE_MARGIN) -> Box:
     w, h = frame[2] - frame[0], frame[3] - frame[1]
     return (frame[0] - margin * w, frame[1] - margin * h,
             frame[2] + margin * w, frame[3] + margin * h)
 
 
-def needed_resolution(frame, print_w_in, dpi=DPI) -> float:
-    """Metres of ground per printed pixel: the finest detail the print can show."""
+def needed_resolution(frame: Box, print_w_in: float, dpi: float = DPI) -> float:
     return (frame[2] - frame[0]) / (print_w_in * dpi)
 
 
-def _nice_floor(m) -> float:
-    step = 5.0 if m < 100 else 10.0 if m < 500 else 50.0
-    return step * math.floor(m / step)
+def _nice_grid(need_m: float, finest: int) -> float:
+    if need_m < STATIC_LAYERS_M[0]:
+        return max(float(finest), math.floor(need_m * 4) / 4.0)
+    step = 5.0 if need_m < 100 else 10.0 if need_m < 500 else 50.0
+    return step * math.floor(need_m / step)
 
 
-def _nice_grid(need_m, finest) -> float:
-    """The plate cell region_prep would reach for at `need_m`, ignoring whether a
-    static layer is actually covered: nice steps (5 m under 100 m, 10 m under 500 m,
-    else 50 m) at or above 10 m, quarter metres below it, never finer than `finest`."""
-    if need_m >= STATIC_LAYERS_M[0]:
-        return _nice_floor(need_m)
-    return max(float(finest), math.floor(need_m * 4) / 4.0)
+type Coverage = Mapping[int, float] | Mapping[str, float] | Mapping[int | str, float]
 
 
-def reference_share(coverage) -> float:
-    """The share of the ground that is the US, by choose_grid's rule: the best share
-    among the layers at or finer than 10 m, else the best of whatever layers are
-    present (see choose_grid's docstring). `coverage` maps layer metres (int or
-    str) to share and must not be empty."""
-    coverage = {int(r): share for r, share in coverage.items()}
-    us_reference = [share for r, share in coverage.items() if r <= 10]
-    return max(us_reference) if us_reference else max(coverage.values())
+def reference_share(coverage: Coverage) -> float:
+    """Best share among layers <= 10 m (US-only), else best share of any layer present."""
+    by_m = {int(r): float(s) for r, s in coverage.items()}
+    us = [s for r, s in by_m.items() if r <= 10]
+    return max(us) if us else max(by_m.values())
 
 
-def choose_grid(need_m, coverage) -> dict:
-    """The plate's grid for a print that needs `need_m` metres of ground per pixel.
-    `coverage` maps 3DEP layer metres (int, or a string as JSON round-trips them) to
-    the share of the plate it covers.
-
-    region_prep fetches every grid at its own cell size: 10, 30 and 60 m from the
-    static tiles, anything else from the dynamic service, which resamples the finest
-    data it holds. grid_m is the plate's cell (its native_resolution_m). layer_m is
-    the 3DEP layer the data comes from. upsample is grid_m / need_m, at least 1.
-    widen is True when even the finest layer is past MAX_UPSAMPLE, so the caller
-    must widen the frame. us_share is the reference share coverage is judged
-    against: the caller warns when it is below 1.0 (ocean or a border clips the
-    plate).
-
-    For need_m >= 10, a covered static layer (10 or 30 m; never 60, Alaska-only in
-    the lower 48) is preferred whenever it can serve the need without upsampling
-    past STATIC_SPAN: the largest such L with L <= need_m <= STATIC_SPAN * L is
-    used exactly, as its own layer. The static tiles are COGs and fetch reliably;
-    the dynamic WMS (elevation.nationalmap.gov) does not -- a real 35 m order plate
-    failed it three times running even with generous retries, while static fetches
-    never have. Since STATIC_SPAN is 2.0, a plate built this way holds at most 4x
-    the print's pixel count (2x per side). When no covered static layer's span
-    holds the need, grid selection falls back to the nice-floor path below,
-    unchanged.
-
-    Coverage is judged relative to a reference layer, not against an absolute bar:
-    a plate that reaches the Pacific or a national border can never be fully
-    covered by any layer, but a layer that covers everything the reference layer
-    covers is still the right one to use (COVERAGE_TOLERANCE). The reference is the
-    best share among the layers at or finer than 10 m that are present in
-    `coverage` (1, 3, 10): 10 m is the 1/3 arc-second nationwide layer, the honest
-    read of "how much of this plate is the US." A coarser layer (30, 60) can cover
-    Canada or Mexico too -- a Montana/Alberta border box once read {10: 0.5253,
-    30: 1.0}, and taking 30 m's 1.0 as the reference would have called the plate
-    fully covered and silently dropped 10 m detail from the US two-thirds of it.
-    When no layer at or finer than 10 m is present in `coverage` (a coarse-need
-    query that only asked for 30 m and up), the reference falls back to the best
-    share among whatever layers are present. A plate mostly outside US elevation
-    data (US_SHARE_MIN) is refused outright rather than quietly built from
-    whatever scrap of US ground it has.
-
-    The static 60 m 3DEP tiles cover Alaska only (USGS_Seamless_DEM_2.vrt, lon
-    -180..-127, lat 51..72); the 3DEP index correctly reads 0.0 for the 60 m layer
-    everywhere in the lower 48, even well inland, because there is genuinely no
-    60 m tile there. A nice grid landing on 60 m therefore always steps down to
-    55 m in an order plate, served dynamically from whatever finer layer really is
-    covered -- this is required, not a cosmetic fallback: region_prep has no 60 m
-    data to reach for south of Alaska.
-
-    A nice grid at or above 10 m can land on a static size (10, 30, 60) whose own
-    layer isn't fully covered even when a finer layer is: region_prep would then
-    reach for a static tile with holes in it. When that happens the grid steps down
-    to the next non-static value below that size (10 -> 9.75, 30 -> 25, 60 -> 55) so
-    the dynamic service serves it from the finest layer that is actually covered,
-    and layer_m records that layer instead of the uncovered static one."""
-    coverage = {int(r): share for r, share in coverage.items()}
-    eligible = {r: share for r, share in coverage.items()
-               if USE_DYNAMIC_FINE or r in STATIC_LAYERS_M}
+def choose_grid(need_m: float, coverage: Coverage) -> dict[str, Any]:
+    """Pick the DEM grid and 3DEP source layer for `need_m`. Prefers covered static tiles
+    (10 or 30 m; 60 m is Alaska-only) within STATIC_SPAN over the dynamic WMS."""
+    eligible = {int(r): float(s) for r, s in coverage.items()
+                if USE_DYNAMIC_FINE or int(r) in STATIC_LAYERS_M}
     if not eligible:
-        raise PlateError("No 3DEP elevation layer reports any coverage for this "
-                         "ground.")
+        raise PlateError("No 3DEP elevation layer reports any coverage for this ground.")
     best = reference_share(eligible)
     if best < US_SHARE_MIN:
         raise PlateError("Most of this plate has no US elevation data (ocean or "
                          "across a border). Frame the tracks tighter or choose a "
                          "smaller print.")
-    covered = sorted(r for r, share in eligible.items()
-                     if share >= best - COVERAGE_TOLERANCE)
+    covered = sorted(r for r, s in eligible.items() if s >= best - COVERAGE_TOLERANCE)
     finest = covered[0]
     if finest > need_m:
-        upsample = finest / need_m
-        return {"grid_m": float(finest), "layer_m": finest, "upsample": upsample,
-                "widen": upsample > MAX_UPSAMPLE, "us_share": best}
-    if need_m >= STATIC_LAYERS_M[0]:
-        static_pick = max((L for L in STATIC_LAYERS_M[:-1]
-                           if L in covered and L <= need_m <= STATIC_SPAN * L),
-                          default=None)
-        if static_pick is not None:
-            return {"grid_m": float(static_pick), "layer_m": static_pick,
-                    "upsample": 1.0, "widen": False, "us_share": best}
+        up = finest / need_m
+        return {"grid_m": float(finest), "layer_m": finest, "upsample": up,
+                "widen": up > MAX_UPSAMPLE, "us_share": best}
+    static = max((L for L in STATIC_LAYERS_M[:-1]
+                  if L in covered and L <= need_m <= STATIC_SPAN * L), default=None)
+    if static is not None:
+        return {"grid_m": float(static), "layer_m": static,
+                "upsample": 1.0, "widen": False, "us_share": best}
     grid = _nice_grid(need_m, finest)
-    if grid in STATIC_LAYERS_M and int(grid) not in covered:
-        grid = _nice_grid(grid - 1e-6, finest)
-        layer = finest
-    else:
-        layer = int(grid) if grid in STATIC_LAYERS_M else finest
-    return {"grid_m": grid, "layer_m": layer, "upsample": 1.0, "widen": False,
-            "us_share": best}
+    uncovered_static = grid in STATIC_LAYERS_M and int(grid) not in covered
+    grid = _nice_grid(grid - 1e-6, finest) if uncovered_static else grid
+    layer = int(grid) if grid in STATIC_LAYERS_M and not uncovered_static else finest
+    return {"grid_m": grid, "layer_m": layer, "upsample": 1.0, "widen": False, "us_share": best}
 
 
-def widen_for_upsample(frame, layer_m, print_w_in, dpi=DPI) -> tuple:
-    """Grow the frame until `layer_m` data is at most MAX_UPSAMPLE times too coarse.
-    The 1e-6 headroom keeps validate()'s strict `<` from reading exactly 2x as too
-    tight after float round-trips; it assumes a whole-number print width, since
-    validate() rounds to whole pixels and every paper-table size is a whole number
-    of inches."""
-    width = layer_m / MAX_UPSAMPLE * print_w_in * dpi * (1.0 + 1e-6)
-    return widen_frame(frame, width)
+def widen_for_upsample(frame: Box, layer_m: float, print_w_in: float, dpi: float = DPI) -> Box:
+    """Grow frame until layer_m is within MAX_UPSAMPLE (1e-6 headroom for float round-trip)."""
+    return widen_frame(frame, layer_m / MAX_UPSAMPLE * print_w_in * dpi * (1.0 + 1e-6))
 
 
-def _scaled(frame, factor, cy=None) -> tuple:
-    """`frame` grown by `factor` about its centre (or about the height `cy`)."""
-    cx = (frame[0] + frame[2]) / 2.0
-    cy = (frame[1] + frame[3]) / 2.0 if cy is None else cy
-    return _centred(cx, cy, (frame[2] - frame[0]) * factor, (frame[3] - frame[1]) * factor)
-
-
-def _band_factor(print_h_in, band_h_in) -> float:
-    """How much a frame grows when a band of `band_h_in` takes the top or the bottom of a
-    `print_h_in` tall print and the frame keeps its whole ground height beside it."""
+def _scale_band(frame: Box, print_h_in: float, band_h_in: float, side: str,
+                *, invert: bool = False) -> Box:
+    if band_h_in <= 0:
+        return (frame[0], frame[1], frame[2], frame[3])
     if print_h_in <= band_h_in:
         raise PlateError(f"A {band_h_in:.2f} in photo band does not fit a "
                          f"{print_h_in:g} in tall print.")
-    return print_h_in / (print_h_in - band_h_in)
+    ratio = (print_h_in - band_h_in) / print_h_in
+    factor = ratio if invert else 1.0 / ratio
+    w, h = (frame[2] - frame[0]) * factor, (frame[3] - frame[1]) * factor
+    cy = frame[3] - h / 2.0 if side == "bottom" else frame[1] + h / 2.0
+    return _centred((frame[0] + frame[2]) / 2.0, cy, w, h)
 
 
-def _anchored(frame, factor, side) -> tuple:
-    """`frame` scaled by `factor`, its edge away from the band (the bottom for a "top"
-    band, the top for a "bottom" one) held where it is, centred across."""
-    grown = (frame[3] - frame[1]) * factor
-    cy = frame[1] + grown / 2.0 if side != "bottom" else frame[3] - grown / 2.0
-    return _scaled(frame, factor, cy)
+def band_frame(frame: Box, print_h_in: float, band_h_in: float, side: str) -> Box:
+    """Grow `frame` to add `band_h_in` on `side`, keeping the opposite edge fixed."""
+    return _scale_band(frame, print_h_in, band_h_in, side)
 
 
-def band_frame(frame, print_h_in, band_h_in, side) -> tuple:
-    """The frame of a poster whose photos hang in a band across its `side` ("top" or
-    "bottom") end (order photos, B2): `frame` keeps its ground height below (or above)
-    the band, and the band adds `band_h_in` of ground at the new frame's scale. The
-    width grows by the same factor, so the aspect stays the print's and the whole of
-    `frame` stays on the map, out of the band. unband_frame is its inverse."""
-    if band_h_in <= 0:
-        return tuple(frame)
-    return _anchored(frame, _band_factor(print_h_in, band_h_in), side)
+def unband_frame(frame: Box, print_h_in: float, band_h_in: float, side: str) -> Box:
+    """Inverse of band_frame."""
+    return _scale_band(frame, print_h_in, band_h_in, side, invert=True)
 
 
-def unband_frame(frame, print_h_in, band_h_in, side) -> tuple:
-    """The open frame a band frame was grown from: band_frame undone, the edge away from
-    the band held, so band_frame(unband_frame(f)) is f."""
-    if band_h_in <= 0:
-        return tuple(frame)
-    return _anchored(frame, 1.0 / _band_factor(print_h_in, band_h_in), side)
-
-
-def photo_plan_frame(frame, print_h_in, band_h_in, side) -> tuple:
-    """The frame a plate is planned round when the order has photos: the union of `frame`
-    (the open layout's) and the band frame on the band's current `side` ("top" or
-    "bottom"), so the plate holds either layout on that side. The band frame already
-    holds `frame`, so the union is that frame; it is taken as a union anyway, so the
-    promise does not rest on how band_frame is anchored. Only the one side is planned:
-    growing for both ends scaled a short landscape print about 7.5 times in area.
-    A switch to the other side is a Prepare again (check_holes warns first)."""
-    if band_h_in <= 0:
-        return tuple(frame)
+def photo_plan_frame(frame: Box, print_h_in: float, band_h_in: float, side: str) -> Box:
+    """Union of open `frame` and its band frame on `side`, so one plate serves both layouts."""
     grown = band_frame(frame, print_h_in, band_h_in, side)
     return (min(frame[0], grown[0]), min(frame[1], grown[1]),
             max(frame[2], grown[2]), max(frame[3], grown[3]))
 
 
-def curated_fit(track_bbox_lonlat, aspect, print_w_in, regions, grow=None):
-    """The first curated plate that holds the nestled frame's plate (the frame plus
-    its PLATE_MARGIN border) at the print's resolution with no upsampling. A built
-    plate carries that margin round the frame for oblique previews and studio frame
-    changes, so a reused plate must hold it too, not just the bare frame. `regions`
-    holds dicts with id, crs ("EPSG:n"), bounds (CRS metres) and native_resolution_m.
-    `grow`, when given, maps the frame to the larger frame the plate must hold (an
-    order with photos: photo_plan_frame on the current band side); the resolution is
-    still the frame's own.
-    Returns {"region", "frame", "need_m", "epsg"} or None."""
+def curated_fit(track_bbox_lonlat: Box, aspect: float, print_w_in: float,
+                regions: Sequence[Mapping[str, Any]],
+                grow: Callable[[Box], Box] | None = None) -> dict[str, Any] | None:
+    """First curated plate holding the frame's plate_bounds at <= need_m with no upsampling."""
     for r in regions:
         epsg = int(str(r["crs"]).split(":")[1])
         frame = nestled_frame(project_bbox(track_bbox_lonlat, epsg), aspect)
         need = needed_resolution(frame, print_w_in)
         plate = plate_bounds(grow(frame) if grow else frame)
         b = r["bounds"]
-        inside = (plate[0] >= b[0] and plate[1] >= b[1]
-                  and plate[2] <= b[2] and plate[3] <= b[3])
-        if inside and r["native_resolution_m"] <= need:
+        if (plate[0] >= b[0] and plate[1] >= b[1] and plate[2] <= b[2] and plate[3] <= b[3]
+                and r["native_resolution_m"] <= need):
             return {"region": r, "frame": frame, "need_m": need, "epsg": epsg}
     return None
