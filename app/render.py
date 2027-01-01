@@ -423,11 +423,8 @@ _GRADE_RAMP = ((0.0, (70, 120, 176)), (0.5, (214, 158, 58)), (1.0, (188, 74, 60)
 GRADE_FULL_SCALE = 0.10
 
 def _ramp_array(stops, t):
-    """`_ramp` for a whole vertex array at once -> (N, 3) uint8. The scalar form ran a
-    Python loop per vertex (a season of GPX is tens of thousands of them); this picks
-    the same interval (the first whose upper stop is >= t, which is what the scalar
-    loop's first `t <= t1` hit means) and evaluates the same
-    `c0 + (c1 - c0) * f` in float64, then the same round-half-to-even. Bit-identical."""
+    """(N, 3) uint8: each value's colour between the stops around it. A value outside 0..1
+    is clamped, and one that is not finite takes the first stop."""
     t = np.asarray(t, dtype=float)
     t = np.where(np.isfinite(t), t, 0.0)
     np.clip(t, 0.0, 1.0, out=t)
@@ -2050,8 +2047,7 @@ def _contour_distance(elev, interval):
     Distance = |frac| / |gradient|, so a line drawn from it holds its screen width
     across slopes and DPIs; flat ground (gradient ~ 0) is infinitely far from a level
     and so draws nothing, rather than flooding a whole plateau that sits exactly on
-    one. Split out from `_contour_alpha` because it does ALL the work and does not
-    depend on the line width -- the minor and index passes share one computation."""
+    one. It does not depend on the line width, so the minor and index passes share it."""
     t = elev / float(interval)
     f = np.abs(t - np.round(t))
     gy, gx = np.gradient(t)

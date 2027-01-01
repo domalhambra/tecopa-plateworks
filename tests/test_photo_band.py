@@ -231,7 +231,7 @@ def test_occupancy_marks_routes_and_furniture(monkeypatch):
 
     def no_relief(*a, **kw):
         raise AssertionError("occupancy painted the relief")
-    monkeypatch.setattr(render, "_relief_or_override", no_relief)
+    monkeypatch.setattr(render, "shaded_relief", no_relief)
     occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
     w, h = spec.pixel_size(dpi)
     assert occ.size_px == (w, h) and occ.route.shape == (h, w) and occ.route.dtype == bool

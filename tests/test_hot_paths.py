@@ -110,6 +110,16 @@ def test_dateless_tracks_each_count_separately():
 # 2. render._ramp_array -- the per-vertex track colour ramp
 # --------------------------------------------------------------------------
 
+def _scalar_ramp(stops, t):
+    """The plain definition of the colour ramp, one value at a time: the reference."""
+    t = 0.0 if not np.isfinite(t) else float(min(1.0, max(0.0, t)))
+    for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
+        if t <= t1:
+            f = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
+            return tuple(int(round(c0[k] + (c1[k] - c0[k]) * f)) for k in range(3))
+    return stops[-1][1]
+
+
 @pytest.mark.parametrize("stops", [render._ELEV_RAMP, render._GRADE_RAMP])
 def test_ramp_array_matches_the_scalar_ramp(stops):
     stop_ts = np.array([s[0] for s in stops])
@@ -119,7 +129,7 @@ def test_ramp_array_matches_the_scalar_ramp(stops):
         stop_ts, stop_ts - 1e-16, stop_ts + 1e-16,     # exactly on / astride a stop
         np.linspace(0.0, 1.0, 2001),                   # dense: hits half-way roundings
     ])
-    want = np.array([render._ramp(stops, v) for v in vals], np.uint8)
+    want = np.array([_scalar_ramp(stops, v) for v in vals], np.uint8)
     assert np.array_equal(render._ramp_array(stops, vals), want)
 
 
