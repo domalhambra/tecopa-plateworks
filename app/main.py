@@ -1,12 +1,13 @@
 # app/main.py
-import io, json, math, os, re, shutil, time, zipfile
+import io, json, math, os, re, time, zipfile
 import dataclasses
 import hashlib
 import logging
-from typing import List, Optional
+from pathlib import Path
+from typing import Any, List, Optional
 from PIL import Image
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from app.geo import (crs_to_overview_px, crop_px_to_crs_window,
@@ -59,46 +60,26 @@ def _refine_dpi(spec):
     cap = REFINE_DPI_CAP if spec.output_kind == "print" else spec.final_dpi()
     return min(cap, (REFINE_MAX_PIXELS / area_in) ** 0.5, spec.final_dpi())
 
-# Lifecycle TTL (red-team V1-8): a back-to-back concierge day otherwise leaks disk +
-# memory (finals, blobs, job records, uploaded photos were never evicted). Default 24h;
-# set 0 to disable eviction (e.g. an archival run).
+# How long finals, job records and uploaded photos are kept. 0 keeps them for good.
 TTL_SECONDS = float(os.environ.get("TECOPA_TTL_SECONDS", 86400))
-
-# server foundation (v1.3): outputs go to a blob store, finals render off the
-# request thread via a job queue. Both are local impls behind interfaces that a
-# networked store / broker drops into later (see blobs.py, jobs.py).
 BLOBS = blobs.LocalBlobs(os.environ.get("TECOPA_BLOBS", "blobs"), ttl_seconds=TTL_SECONDS)
-# one render at a time by default: a 300-dpi final peaks at ~5 GB RSS, so unbounded
-# concurrency could OOM the operator's machine on double-click (red-team).
-QUEUE = jobs.ThreadJobQueue(
-    ttl_seconds=TTL_SECONDS,
-    max_concurrency=int(os.environ.get("TECOPA_RENDER_CONCURRENCY", 1)))
 
-# Region builds run on their OWN single-slot queue: a multi-minute DEM fetch must
-# never block poster renders behind it, and TECOPA_RENDER_CONCURRENCY must not
-# break the one-build-at-a-time guarantee.
-BUILD_QUEUE = jobs.ThreadJobQueue(ttl_seconds=TTL_SECONDS, max_concurrency=1)
-# Proof refines get the same isolation for the same reason in reverse: a refine
-# queued behind a final would defeat "the preview sharpens while you look at it".
-# A refine peaks far below a final (REFINE_MAX_PIXELS), so one extra slot is safe.
-PROOF_QUEUE = jobs.ThreadJobQueue(ttl_seconds=TTL_SECONDS, max_concurrency=1)
-# Base-layer cache: ~90% of a proof is the terrain layer, and most style knobs cannot
-# change it (see docs/superpowers/plans/2026-07-26-base-layer-cache.md). Bounded by
-# BYTES because an entry swings ~20x between a 96 dpi draft and a 200 dpi High-relief
-# refine. Wired into the two PROOF paths only: a final renders at a different dpi so it
-# could never hit, and a 39 MP entry would evict everything the studio depends on.
-# TECOPA_BASE_CACHE_MB=0 disables it.
-BASE_CACHE = basecache.BaseCache(
-    int(float(os.environ.get("TECOPA_BASE_CACHE_MB", basecache.DEFAULT_MB)) * 1_000_000))
-# Route-ink cache: with the terrain cached, the inked route is what is left -- 89% of a
-# warm knob at 18x24/200 dpi -- and 20 of the 26 knobs the base cache serves cannot
-# change it either (docs/superpowers/plans/2026-07-27-route-ink-cache.md). Wired into
-# the same two PROOF paths, for the same reasons. Its entries are ~50x smaller than the
-# base cache's because a route ribbon is non-zero on ~1% of a sheet and the layer is
-# stored on that support, hence the much smaller default budget.
-# TECOPA_INK_CACHE_MB=0 disables it.
-INK_CACHE = basecache.BaseCache(
-    int(float(os.environ.get("TECOPA_INK_CACHE_MB", basecache.INK_DEFAULT_MB)) * 1_000_000))
+# Three queues, so a build of several minutes never holds up a final, and a final never
+# holds up the proof on screen. One final at a time: each peaks near 5 GB.
+QUEUE: jobs.ThreadJobQueue[str] = jobs.ThreadJobQueue(
+    TTL_SECONDS, int(os.environ.get("TECOPA_RENDER_CONCURRENCY", 1)))
+BUILD_QUEUE: jobs.ThreadJobQueue[dict[str, Any]] = jobs.ThreadJobQueue(TTL_SECONDS)
+PROOF_QUEUE: jobs.ThreadJobQueue[str] = jobs.ThreadJobQueue(TTL_SECONDS)
+
+
+def _cache(variable: str, default_mb: int) -> basecache.BaseCache:
+    return basecache.BaseCache(int(float(os.environ.get(variable, default_mb)) * 1_000_000))
+
+
+# The proof loop's two caches, the painted terrain and the inked route. A final renders
+# at another dpi and never hits them. 0 MB turns one off.
+BASE_CACHE = _cache("TECOPA_BASE_CACHE_MB", basecache.DEFAULT_MB)
+INK_CACHE = _cache("TECOPA_INK_CACHE_MB", basecache.INK_DEFAULT_MB)
 PREP_PYTHON = os.environ.get("TECOPA_PREP_PYTHON", ".venv-prep/bin/python")
 PREP_SCRIPT = os.environ.get("TECOPA_PREP_SCRIPT", "region_prep.py")
 LABELS_SCRIPT = os.environ.get("TECOPA_LABELS_SCRIPT", "scripts/build_labels.py")
@@ -180,7 +161,7 @@ def _delivery_name(spec, fmt: str) -> str:
 
 
 def _delivery_media(spec, fmt: str) -> str:
-    return "application/zip" if panel_geo.is_set(spec) else FINAL_FORMATS[fmt][1]
+    return MEDIA_TYPES[os.path.splitext(_delivery_name(spec, fmt))[1]]
 
 
 def _encode_delivery(img, spec, fmt: str, manifest, dpi) -> bytes:
@@ -779,24 +760,9 @@ VALID_ICONS = {"", "dot", "peak", "camp", "water", "flag", "camera", "star"}
 UPLOADS_DIR = os.environ.get("TECOPA_UPLOADS", "uploads")
 
 def _sweep_uploads(ttl_seconds=TTL_SECONDS, root=UPLOADS_DIR):
-    """Evict per-session photo dirs whose last write is older than the TTL (V1-8).
-    Never touch a dir whose session still exists -- a stamped proof may reference the
-    photos, and deleting them under a live session silently dropped photos from a
-    final rendered the next day (red-team). Dir name == session id."""
-    if not ttl_seconds or not os.path.isdir(root):
-        return
-    cutoff = time.time() - ttl_seconds
-    removed = 0
-    for name in os.listdir(root):
-        d = os.path.join(root, name)
-        try:
-            if os.path.isdir(d) and os.path.getmtime(d) < cutoff and not session.has(name):
-                shutil.rmtree(d, ignore_errors=True)
-                removed += 1
-        except OSError:
-            pass
-    if removed:
-        log.info("event=uploads.sweep removed=%d ttl_s=%s", removed, ttl_seconds)
+    """Evict stale photo folders, never one whose session is live: its proof may still
+    point at the photos. A folder's name is its session id."""
+    blobs.evict(Path(root), ttl_seconds, keep=session.has)
 
 @app.post("/api/regions/plan")
 async def region_plan(files: List[UploadFile] = File(...)):
@@ -896,14 +862,45 @@ async def region_build(req: RegionBuildRequest):
     return {"job": jid}
 
 
+def _job_or_404(queue, jid: str):
+    try:
+        return queue.status(jid)
+    except KeyError:
+        raise HTTPException(404, "Unknown or expired job") from None
+
+
+def _job_reply(job, result_url: str) -> dict[str, Any]:
+    match job:
+        case jobs.Done():
+            return {"state": job.state, "error": None, "result": result_url}
+        case jobs.Failed():
+            return {"state": job.state, "error": job.error}
+        case _:
+            return {"state": job.state, "error": None}
+
+
+# the media type of each kind of result, by the extension its blob key ends in
+MEDIA_TYPES = {".png": "image/png", ".pdf": "application/pdf", ".zip": "application/zip",
+               ".webp": "image/webp", ".mp4": "video/mp4"}
+
+
+def _job_file(job) -> FileResponse:
+    """A finished job's file. Its blob key ends in the name the download should have."""
+    if not isinstance(job, jobs.Done):
+        raise HTTPException(409, f"job is {job.state}")
+    if not BLOBS.exists(job.result):
+        raise HTTPException(404, "result expired")
+    name = os.path.basename(job.result)
+    return FileResponse(BLOBS.path(job.result), filename=name,
+                        media_type=MEDIA_TYPES[os.path.splitext(name)[1]])
+
+
 @app.get("/api/regions/build/{jid}")
 async def region_build_status(jid: str):
-    try:
-        st = BUILD_QUEUE.status(jid)
-    except KeyError:
-        raise HTTPException(404, "Unknown build job")
-    return {"state": st["state"], "progress": st.get("progress"),
-            "error": st["error"], "result": st["result"]}
+    job = _job_or_404(BUILD_QUEUE, jid)
+    return {"state": job.state, "progress": BUILD_QUEUE.progress(jid),
+            "error": job.error if isinstance(job, jobs.Failed) else None,
+            "result": job.result if isinstance(job, jobs.Done) else None}
 
 # Photo upload guards (red-team V1-6): a small file can declare enormous dimensions
 # (decompression bomb) or just be huge. Cap the raw bytes and the decoded pixel count.
@@ -1237,52 +1234,33 @@ async def proof(session_id: str = Form(...),
     _wash_marks_or_422(spec)
     t0 = time.time()
     try:
-        img = render.rasterize(spec, dpi=_proof_dpi(spec), region_dir=region.dir,
-                               watermark=True, cfg=region.cfg, base_cache=BASE_CACHE,
-                               ink_cache=INK_CACHE)
+        png = _preview_png(spec, region.dir, _proof_dpi(spec), region.cfg)
     except SpecError as e:
         log.info("event=proof.reject session=%s reason=%s", session_id, e)
-        raise HTTPException(422, str(e))
-    # stamp only now (invariant 1): a clean proof means the final renders from this same
-    # spec. The off-DEM verdict is DPI-independent, so a stamped spec always renders.
+        raise HTTPException(422, str(e)) from e
+    # stamped only after a clean render, so a stamped spec always renders
     session.update(session_id, spec=spec)
     log.info("event=proof session=%s region=%s kind=%s dpi=%.0f ms=%d",
              session_id, region.id, spec.output_kind, _proof_dpi(spec),
              int((time.time() - t0) * 1000))
-    # a set is shown as it hangs: each gap strip in the wall tone
-    img = panel_geo.paint_gaps(img, spec, _proof_dpi(spec))
-    # A proof is the picture you judge AT THE TRIM LINE: crop the bleed band off the
-    # PREVIEW (never the stamped spec -- the FINAL carries the bleed) so the wizard's
-    # crop/marker registration (proof px == spec.crop) keeps holding exactly, with no
-    # client math. The proof stays a faithful scale of the final's trim box -- which
-    # is what the lab's cut produces. (±1 px vs round(trim*dpi) from double rounding:
-    # a fit-to-screen preview, fractional registration -- recorded in the plan.)
-    if spec.bleed_in:
-        b = round(spec.bleed_in * _proof_dpi(spec))
-        w, h = img.size
-        img = img.crop((b, b, w - b, h - b))
-    buf = io.BytesIO(); img.save(buf, "PNG"); buf.seek(0)
-    return StreamingResponse(buf, media_type="image/png")
+    return Response(png, media_type="image/png")
 
+def _preview_png(spec, region_dir, dpi, cfg) -> bytes:
+    """The picture to judge on screen: the final's own, watermarked, each gap of a set in
+    the wall tone, cut at the trim line. The spec keeps its bleed for the print."""
+    img = render.rasterize(spec, dpi=dpi, region_dir=region_dir, watermark=True, cfg=cfg,
+                           base_cache=BASE_CACHE, ink_cache=INK_CACHE)
+    img = panel_geo.paint_gaps(img, spec, dpi)
+    bleed = round(spec.bleed_in * dpi)
+    buf = io.BytesIO()
+    img.crop((bleed, bleed, img.width - bleed, img.height - bleed)).save(buf, "PNG")
+    return buf.getvalue()
 
 # ---- progressive proof: the refine pass ----
 
-def _render_refine_to_blob(spec, region_dir, key, cfg=None, base_cache=None,
-                           ink_cache=None):
-    """The refine worker: re-rasterize the stamped spec at _refine_dpi with the same
-    watermark + bleed-band crop as the sync draft, so the sharp image is a drop-in
-    replacement for the draft the client is already showing. Runs on PROOF_QUEUE."""
-    dpi = _refine_dpi(spec)
-    img = render.rasterize(spec, dpi=dpi, region_dir=region_dir,
-                           watermark=True, cfg=cfg, base_cache=base_cache,
-                           ink_cache=ink_cache)
-    img = panel_geo.paint_gaps(img, spec, dpi)
-    if spec.bleed_in:
-        b = round(spec.bleed_in * dpi)
-        w, h = img.size
-        img = img.crop((b, b, w - b, h - b))
-    buf = io.BytesIO(); img.save(buf, "PNG")
-    BLOBS.put(key, buf.getvalue())
+def _render_refine_to_blob(spec, region_dir, key, cfg=None) -> str:
+    """The same preview, sharper: it replaces the draft on screen."""
+    BLOBS.put(key, _preview_png(spec, region_dir, _refine_dpi(spec), cfg))
     return key
 
 @app.post("/api/proof/refine")
@@ -1297,88 +1275,47 @@ async def proof_refine(session_id: str = Form(...)):
     if dpi <= _proof_dpi(spec) * 1.2:
         return {"skip": True, "dpi": _proof_dpi(spec)}
     key = f"{session_id}/proof_refine.png"
-    jid = PROOF_QUEUE.submit(_render_refine_to_blob, spec, region.dir, key, region.cfg,
-                             BASE_CACHE, INK_CACHE)
+    jid = PROOF_QUEUE.submit(_render_refine_to_blob, spec, region.dir, key, region.cfg)
     log.info("event=proof.refine.submit session=%s dpi=%.0f jid=%s", session_id, dpi, jid)
     return {"skip": False, "job": jid, "dpi": dpi}
 
 @app.get("/api/proof/refine/{jid}")
 async def proof_refine_status(jid: str):
-    """Refine jobs live on PROOF_QUEUE, not QUEUE, so they never appear in the
-    exports drawer's /api/jobs namespace -- they get their own status door."""
-    try:
-        s = PROOF_QUEUE.status(jid)
-    except KeyError:
-        raise HTTPException(404, "Unknown refine job")
-    out = {"state": s["state"], "error": s["error"]}
-    if s["state"] == "done":
-        out["result"] = f"/api/proof/refine/{jid}/result"
-    return out
+    return _job_reply(_job_or_404(PROOF_QUEUE, jid), f"/api/proof/refine/{jid}/result")
 
 @app.get("/api/proof/refine/{jid}/result")
 async def proof_refine_result(jid: str):
-    try:
-        s = PROOF_QUEUE.status(jid)
-    except KeyError:
-        raise HTTPException(404, "Unknown refine job")
-    if s["state"] != "done":
-        raise HTTPException(409, f"job is {s['state']}")
-    key = s["result"]
-    if not BLOBS.exists(key):
-        raise HTTPException(404, "result expired")
-    return FileResponse(BLOBS.path(key), media_type="image/png")
+    return _job_file(_job_or_404(PROOF_QUEUE, jid))
+
+def _prepare_final(session_id: str, fmt: str, embed_spec: bool):
+    """(spec, region dir, blob key, format, manifest): the arguments of _render_to_blob,
+    for the proof this session approved. The photos are embedded here, so the render and
+    the record hold the same bytes."""
+    fmt = _require_format(fmt)
+    spec, region, sources, lineage = _require_stamped(session_id)
+    _require_format(fmt, spec)
+    spec, manifest = _final_with_record(spec, spec.final_dpi(), sources, embed_spec, lineage,
+                                        provenance.region_pack_for(region.dir, spec), fmt)
+    return spec, region.dir, f"{session_id}/{_delivery_name(spec, fmt)}", fmt, manifest
 
 @app.post("/api/final")
 async def final(session_id: str = Form(...), format: str = Form("png"),
                 embed_spec: bool = Form(True)):
-    fmt = _require_format(format)      # membership first: a bad format is a 422 even
-                                       # when the session is gone (the old contract)
-    spec, region, sources, lineage = _require_stamped(session_id)
-    _require_format(fmt, spec)         # the wallpaper PNG-only policy needs the spec
-    dpi = spec.final_dpi()
-    # the file names its plate: hashed from the assets once per final, never cached.
-    # spec.labels/biome ride along so the block covers exactly the assets these pixels read.
-    rp = provenance.region_pack_block(region.dir, labels=spec.labels, biome=spec.biome,
-                                      dry_lakes=spec.dry_lakes)
-    # canonicalize photos -> the render + manifest share them, within the record budget
-    spec, manifest = _final_with_record(spec, dpi, sources, embed_spec, lineage, rp,
-                                        fmt)
-    t0 = time.time()
+    work = _prepare_final(session_id, format, embed_spec)
     try:
-        img = render.rasterize(spec, dpi=dpi, region_dir=region.dir,
-                               watermark=False, cfg=region.cfg)
+        key = _render_to_blob(*work)
     except SpecError as e:
         log.info("event=final.reject session=%s reason=%s", session_id, e)
-        raise HTTPException(422, str(e))
-    # Route the final through the blob seam (V1-8): stop littering region.dir with
-    # final_*.png. Same key + encoding as the async path, so both serve identically.
-    # The KEY carries the self-documenting name, so every serving path (this
-    # FileResponse, /api/jobs/{jid}/result) says what the file is for free.
-    key = f"{session_id}/{_delivery_name(spec, fmt)}"
-    BLOBS.put(key, _encode_delivery(img, spec, fmt, manifest, dpi))
-    log.info("event=final session=%s region=%s dpi=%.0f fmt=%s embed=%s ms=%d",
-             session_id, region.id, dpi, fmt, embed_spec, int((time.time() - t0) * 1000))
-    return FileResponse(BLOBS.path(key), media_type=_delivery_media(spec, fmt),
-                        filename=_delivery_name(spec, fmt))
+        raise HTTPException(422, str(e)) from e
+    name = os.path.basename(key)
+    return FileResponse(BLOBS.path(key), filename=name,
+                        media_type=MEDIA_TYPES[os.path.splitext(name)[1]])
 
 @app.post("/api/final/submit")
 async def final_submit(session_id: str = Form(...), format: str = Form("png"),
                        embed_spec: bool = Form(True)):
-    """Async final: enqueue the render at the compose->rasterize boundary and return
-    a job id, so the request thread doesn't block on a full-resolution paint. Same
-    gate as the sync path (a proof must be stamped first)."""
-    fmt = _require_format(format)
-    spec, region, sources, lineage = _require_stamped(session_id)
-    _require_format(fmt, spec)
-    # embed photos NOW (sync), so the manifest built here and the worker's render below
-    # paint the identical bytes -- the async final and its reprint stay pixel-identical.
-    rp = provenance.region_pack_block(region.dir, labels=spec.labels, biome=spec.biome,
-                                      dry_lakes=spec.dry_lakes)
-    spec, manifest = _final_with_record(spec, spec.final_dpi(), sources, embed_spec,
-                                        lineage, rp, fmt)
-    jid = QUEUE.submit(_render_to_blob, spec, region.dir,
-                       f"{session_id}/{_delivery_name(spec, fmt)}", fmt, manifest)
-    return {"job": jid}
+    """The final as a job, so the request does not wait for a full-size paint."""
+    return {"job": QUEUE.submit(_render_to_blob, *_prepare_final(session_id, format, embed_spec))}
 
 
 # ---- wallpapers: the device-preset table + the multi-device bundle ----
@@ -1405,8 +1342,7 @@ async def wallpapers_submit(session_id: str = Form(...), presets: str = Form(...
     ids = list(dict.fromkeys(p.strip() for p in presets.split(",") if p.strip()))
     if not ids:
         raise HTTPException(422, "presets must name at least one wallpaper preset")
-    rp = provenance.region_pack_block(region.dir, labels=spec.labels, biome=spec.biome,
-                                      dry_lakes=spec.dry_lakes)
+    rp = provenance.region_pack_for(region.dir, spec)
     items, skipped, fitted = [], [], []
     for pid in ids:
         p = _preset_or_422(pid)
@@ -1601,8 +1537,7 @@ async def timelapse_submit(session_id: str = Form(...),
             raise HTTPException(422, "A Journey Light film needs timestamped tracks "
                                      "(a GPX with <time>).")
         track_times = [t.coords_t for t in st["tracks"]]
-    rp = provenance.region_pack_block(region.dir, labels=tspec.labels, biome=tspec.biome,
-                                      dry_lakes=tspec.dry_lakes)
+    rp = provenance.region_pack_for(region.dir, tspec)
     if fmt == "apng" and embed_spec:
         # the APNG carries a record: hold its photos to the record budget NOW (a 422, not
         # a job that fails after the paint). The animation block is the worker's own, so
@@ -1666,37 +1601,12 @@ async def mockups_submit(file: UploadFile = File(...),
 
 @app.get("/api/jobs/{jid}")
 async def job_status(jid: str):
-    try:
-        s = QUEUE.status(jid)
-    except KeyError:
-        raise HTTPException(404, "Unknown job")
-    out = {"state": s["state"], "error": s["error"]}
-    if s["state"] == "done":
-        out["result"] = f"/api/jobs/{jid}/result"
-    return out
+    return _job_reply(_job_or_404(QUEUE, jid), f"/api/jobs/{jid}/result")
 
 @app.get("/api/jobs/{jid}/result")
 async def job_result(jid: str):
-    try:
-        s = QUEUE.status(jid)
-    except KeyError:
-        raise HTTPException(404, "Unknown job")
-    if s["state"] != "done":
-        raise HTTPException(409, f"job is {s['state']}")
-    key = s["result"]
-    if not BLOBS.exists(key):
-        raise HTTPException(404, "result expired")
-    # the blob key carries both the format (its extension maps the media type;
-    # FINAL_FORMATS stays the single source of truth for the formats it owns) and the
-    # self-documenting download name (download_name built the key's basename at
-    # submit time, from the spec that rendered these bytes).
-    ext = key.rsplit(".", 1)[-1] if "." in key else "png"
-    media = (FINAL_FORMATS[ext][1] if ext in FINAL_FORMATS
-             else "application/zip" if ext == "zip"
-             else "image/webp" if ext == "webp"
-             else "video/mp4" if ext == "mp4" else "application/octet-stream")
-    return FileResponse(BLOBS.path(key), media_type=media,
-                        filename=os.path.basename(key))
+    return _job_file(_job_or_404(QUEUE, jid))
+
 
 # ---- self-describing posters: reprint from the file alone (no session, no DB) ----
 # A Tecopa Plateworks PNG carries its own spec (see provenance.py). These two endpoints read
@@ -1752,9 +1662,7 @@ def _manifest_region_or_422(spec, verb: str, manifest=None, allow_plate_mismatch
                                  f"so this poster can't be {verb} here.{painted}")
     _ready_or_503(region)     # geometry first: the pack override below must not bypass it
     if file_pv:
-        server = provenance.region_pack_block(region.dir, labels=spec.labels,
-                                              biome=spec.biome,
-                                              dry_lakes=spec.dry_lakes)
+        server = provenance.region_pack_for(region.dir, spec)
         if server is not None and server["pack_version"] != file_pv:
             if allow_plate_mismatch:
                 log.warning("event=plate.mismatch.overridden region=%s file=%s server=%s",
@@ -1984,9 +1892,7 @@ async def reprint(file: UploadFile = File(...), format: str = Form("png"),
         jid = QUEUE.submit(_render_timelapse_to_blob, spec, region.dir, key, tl_dpi,
                            pacing, manifest.get("sources", []), embed_spec,
                            manifest.get("lineage", []),
-                           provenance.region_pack_block(region.dir, labels=spec.labels,
-                                                        biome=spec.biome,
-                                                        dry_lakes=spec.dry_lakes),
+                           provenance.region_pack_for(region.dir, spec),
                            # the film's own encoding flag: a pre-v1.11 file carries
                            # none -> the legacy branch -> byte-identical reprint.
                            default_image=tl_default)
@@ -2015,10 +1921,7 @@ async def reprint(file: UploadFile = File(...), format: str = Form("png"),
     out = _encode_delivery(img, spec, fmt,
                            _final_manifest(spec, manifest.get("sources", []), embed_spec,
                                            manifest.get("lineage", []),
-                                           region_pack=provenance.region_pack_block(
-                                               region.dir, labels=spec.labels,
-                                               biome=spec.biome,
-                                               dry_lakes=spec.dry_lakes)),
+                                           region_pack=provenance.region_pack_for(region.dir, spec)),
                            spec.final_dpi())
     log.info("event=reprint region=%s fmt=%s embed=%s ms=%d",
              spec.region_id, fmt, embed_spec, int((time.time() - t0) * 1000))

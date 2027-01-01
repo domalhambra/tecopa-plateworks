@@ -202,6 +202,12 @@ def region_pack_block(region_dir, labels: bool = False, biome: bool = False,
             "assets": assets}
 
 
+def region_pack_for(region_dir, spec: CompositionSpec) -> dict | None:
+    """The identity of the plate `spec` is painted from: only the assets it draws."""
+    return region_pack_block(region_dir, labels=spec.labels, biome=spec.biome,
+                             dry_lakes=spec.dry_lakes)
+
+
 def bound_geometry(spec: CompositionSpec) -> CompositionSpec:
     """Refuse a manifest-derived spec whose geometry is a resource bomb, BEFORE
     validate()/rasterize touch it. A crafted PNG could declare millions of points or

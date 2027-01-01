@@ -290,7 +290,7 @@ def test_a_pdf_final_of_a_set_does_not_replace_the_png_one(monkeypatch):
             for fmt in ("png", "pdf")}
     done = {fmt: _wait(c, jid) for fmt, jid in jobs.items()}
     assert all(s["state"] == "done" for s in done.values()), done
-    keys = {fmt: main.QUEUE.status(jid)["result"] for fmt, jid in jobs.items()}
+    keys = {fmt: main.QUEUE.status(jid).result for fmt, jid in jobs.items()}
     assert keys["png"].endswith("_panels.zip") and keys["pdf"].endswith("_panels_pdf.zip")
     for fmt, magic in (("png", b"\x89PNG"), ("pdf", b"%PDF")):
         out = c.get(done[fmt]["result"])

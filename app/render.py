@@ -63,7 +63,6 @@ OBLIQUE_OCCL_TOL_FRAC = 0.004   # an occluder must sit more than this fraction o
 # pixel-valued blur made the proof's halo softer than the final's.
 TRACK_INK = (214, 158, 58)      # desert gold -- warm, saturated, reads against earthy terrain
 TRACK_CASING = (246, 240, 226)  # paper halo under the gold line
-CASING_STRENGTH = 0.7           # halo opacity
 CASING_PAD_PT = 1.0             # halo reach beyond the line, in points
 CASING_BLUR_PT = 1.0            # halo softness, in points (was 1.4 px -- DPI-dependent)
 INK_FREQ_K = 2.5                # first pass inks near-solid; the cap does the limiting
@@ -422,14 +421,6 @@ _GRADE_RAMP = ((0.0, (70, 120, 176)), (0.5, (214, 158, 58)), (1.0, (188, 74, 60)
 # joins the sheet (Edition 2 adds ink, it does not repaint Edition 1), and the same
 # grade reads the same on every poster. Steep hiking trails saturate past 10%.
 GRADE_FULL_SCALE = 0.10
-
-def _ramp(stops, t):
-    t = 0.0 if not np.isfinite(t) else float(min(1.0, max(0.0, t)))
-    for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
-        if t <= t1:
-            f = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
-            return tuple(int(round(c0[k] + (c1[k] - c0[k]) * f)) for k in range(3))
-    return stops[-1][1]
 
 def _ramp_array(stops, t):
     """`_ramp` for a whole vertex array at once -> (N, 3) uint8. The scalar form ran a
@@ -2069,12 +2060,6 @@ def _contour_distance(elev, interval):
     with np.errstate(divide="ignore", invalid="ignore"):
         d_px = np.where(g > 1e-6, f / g, np.inf)
     return d_px, np.round(t).astype(np.int64)
-
-def _contour_alpha(elev, interval, width_px):
-    """Anti-aliased constant-screen-width contour coverage (0..1) plus each pixel's
-    nearest level index."""
-    d_px, levels = _contour_distance(elev, interval)
-    return np.clip(1.0 - d_px / max(width_px, 0.5), 0.0, 1.0), levels
 
 def _draw_contours(rgb_u8, elev_core, dpi, ground_m_per_in, range_m=None):
     """Composite elevation contours over the relief (under water/tracks): minor

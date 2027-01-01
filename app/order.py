@@ -23,6 +23,7 @@ import re
 import tempfile
 import tomllib
 from dataclasses import dataclass
+from typing import Any, Literal, NotRequired, TypedDict
 
 from app import panels as panel_geo
 from app.regionbuild import slugify
@@ -326,7 +327,67 @@ def load(folder) -> Order:
                  viewshed=parse_viewshed(cfg.get("viewshed")))
 
 
-def read_state(order: Order) -> dict:
+class PlateRecord(TypedDict):
+    """The plate Prepare chose. `built` is under the order's own work/plate/."""
+    id: str
+    root: str
+    kind: Literal["curated", "built"]
+    grid_m: float
+    upsample: NotRequired[float]
+    us_share: NotRequired[float]
+    hole_fill: NotRequired[dict[str, Any] | None]
+
+
+class Approval(TypedDict):
+    hash: str
+    at: str
+
+
+class Manual(TypedDict, total=False):
+    """What the studio changed by hand. Prepare reads these and never writes one."""
+    frame: list[float]
+    photos: dict[str, dict[str, Any]]
+    spec: dict[str, Any] | None
+    spec_inputs_hash: str | None
+    spec_set_aside: dict[str, Any]
+    band_side: str
+
+
+class OrderState(TypedDict, total=False):
+    """work/state.json. Every key is optional: an order that never ran Prepare has none."""
+    inputs_hash: str
+    epsg: int
+    print_in: list[float]
+    panels: int
+    gap: float
+    frame: list[float]                  # the frame in use: open_frame, or grown for a band
+    open_frame: list[float]
+    frame_from_manual: list[float] | None
+    track_bounds_m: list[float]
+    fill: float
+    need_m: float
+    plate: PlateRecord
+    landcover_rebuilds: int
+    hole_notes: list[Any]
+    warnings: list[str]
+    photos: list[dict[str, Any]]
+    photo_plan: bool
+    photo_plan_side: str | None
+    photo_layout: str
+    photo_band_side: str
+    photo_box_in: float
+    photo_warnings: list[str]
+    layout_crop: list[float]
+    waypoints: list[dict[str, Any]]
+    waypoints_collapsed: int
+    waypoint_warnings: list[str]
+    proof: dict[str, Any] | None
+    band_frame: bool
+    approval: Approval | None
+    manual: Manual
+
+
+def read_state(order: Order) -> OrderState:
     try:
         with open(order.state_path) as f:
             return json.load(f)
@@ -337,8 +398,8 @@ def read_state(order: Order) -> dict:
                          "Fix or delete it, then run Prepare again.") from ex
 
 
-def write_state(order: Order, updates: dict) -> dict:
-    """Merge `updates` into state.json. The "manual" key is skipped: only set_manual
+def write_state(order: Order, updates: OrderState) -> OrderState:
+    """Merge `updates` into state.json. The "manual" key is skipped: only update_manual
     writes it, so Prepare can never erase a studio change."""
     state = read_state(order)
     for key, value in updates.items():
@@ -348,11 +409,12 @@ def write_state(order: Order, updates: dict) -> dict:
     return state
 
 
-def set_manual(order: Order, key: str, value) -> dict:
+def set_manual(order: Order, key: str, value: object) -> OrderState:
     return update_manual(order, {key: value})
 
 
-def update_manual(order: Order, updates: dict, state_updates: dict | None = None) -> dict:
+def update_manual(order: Order, updates: dict[str, Any],
+                  state_updates: OrderState | None = None) -> OrderState:
     """Set several "manual" keys in one write, so a reader never sees half of them.
     `state_updates` (top-level keys other than "manual") ride the same write: a studio
     edit clears the approval with the edit, never in a second write."""
@@ -365,7 +427,7 @@ def update_manual(order: Order, updates: dict, state_updates: dict | None = None
     return state
 
 
-def _dump(order: Order, state: dict) -> None:
+def _dump(order: Order, state: OrderState) -> None:
     """Write through a unique temp file, so two writers at once (Prepare and the
     studio) never share a temp name, and a reader never sees half a file."""
     os.makedirs(order.work_dir, exist_ok=True)

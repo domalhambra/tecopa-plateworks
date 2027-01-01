@@ -258,7 +258,6 @@ def build_router(*, queues: dict, caches: dict, started: float, forms: dict,
                 "sys_path": list(sys.path),
                 "env": {k: v for k, v in sorted(os.environ.items())
                         if k.startswith("TECOPA_")},
-                "store": session.kind(),
                 "queues": {name: q.max_concurrency for name, q in queues.items()}}
 
     @r.get("/jobs")

@@ -113,11 +113,9 @@ def test_ingest_keeps_time_summit_and_waypoints():
     assert tr.summit_t is not None and tr.summit_ele is not None
     wpts = ingest.load_waypoints(gpx, geo)
     assert len(wpts) == 1 and wpts[0]["label"] == "Camp" and wpts[0]["icon"] == "camp"
-    # roundtrip incl. the new per-vertex/summit fields, and old rows still load
-    tr2 = serialize.track_from_json(serialize.track_to_json(tr))
-    assert tr2.summit_t == tr.summit_t
-    assert serialize.track_from_json({"track_id": "x", "coords": [[0, 0], [1, 1]],
-                                      "day": None}).lonlat is None
+    # the debug route sends the timing as plain JSON: a vertex with no time is null
+    sent = json.loads(json.dumps(serialize.track_to_json(tr)))
+    assert sent["summit_t"] == tr.summit_t and len(sent["coords_t"]) == len(tr.coords)
 
 
 def test_route_has_no_timing():

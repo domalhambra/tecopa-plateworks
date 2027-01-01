@@ -425,7 +425,7 @@ def test_job_result_409_while_running_and_404_when_expired():
     assert c.get(f"/api/jobs/{slow}/result").status_code == 409   # not done yet
     gone = QUEUE.submit(lambda: "nonexistent/blob.png")           # done, blob missing
     for _ in range(200):
-        if QUEUE.status(gone)["state"] == "done":
+        if QUEUE.status(gone).state == "done":
             break
         time.sleep(0.02)
     assert c.get(f"/api/jobs/{gone}/result").status_code == 404   # result expired

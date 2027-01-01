@@ -93,7 +93,6 @@ def test_engine_reports_identity_and_queue_widths():
     assert body["queues"] == {"render": 2}
     assert body["uptime_s"] >= 5
     assert body["pid"] > 0
-    assert body["store"] in ("MemoryStore", "SqliteStore")
     assert all(k.startswith("TECOPA_") for k in body["env"])
 
 
@@ -101,7 +100,7 @@ def test_jobs_lists_each_queue_without_results():
     c, q = _client()
     jid = q.submit(lambda: "secret-result")
     deadline = time.time() + 5
-    while q.status(jid)["state"] != "done" and time.time() < deadline:
+    while q.status(jid).state != "done" and time.time() < deadline:
         time.sleep(0.01)
     rows = c.get("/api/debug/jobs").json()["jobs"]
     assert len(rows) == 1
@@ -925,7 +924,7 @@ def test_studio_post_leaves_the_session_the_jobs_and_the_caches_as_they_were():
     sid = _upload()["session"]
     jid = q.submit(lambda: "done")
     deadline = time.time() + 5
-    while q.status(jid)["state"] != "done" and time.time() < deadline:
+    while q.status(jid).state != "done" and time.time() < deadline:
         time.sleep(0.01)
     before = (_frozen(sid), sorted(session.ids()), q.snapshot(),
               c.get("/api/debug/caches").json())
