@@ -1,5 +1,7 @@
 # The Viewshed Wash Implementation Plan
 
+> Removed on 2027-01-01 (docs/decisions.md). Kept as history.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** An option, off by default, that quiets the ground a poster's real marks cannot see, at any map size, in the studio and in an order that asks for it.

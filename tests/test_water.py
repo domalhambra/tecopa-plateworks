@@ -87,7 +87,7 @@ def test_vignette_pales_the_shore_and_deepens_the_open_water():
     spec = _spec(water_depth=1.0)
     out_w, out_h = spec.pixel_size(150)
     hydro = render._load_hydro(REGION_DIR)
-    mask, t = render._lake_depth_field(hydro, spec, out_w, out_h, None)
+    mask, t = render._lake_depth_field(hydro, spec, out_w, out_h)
     assert mask.any(), "the fixture must actually contain water"
 
     flat = np.asarray(render.rasterize(_spec(), 150, REGION_DIR, cfg=cfg)).astype(int)
@@ -117,8 +117,8 @@ def test_depth_field_is_dpi_stable():
     hydro = render._load_hydro(REGION_DIR)
     fine_w, fine_h = spec.pixel_size(150)
     coarse_w, coarse_h = spec.pixel_size(75)
-    m_f, t_f = render._lake_depth_field(hydro, spec, fine_w, fine_h, None)
-    m_c, t_c = render._lake_depth_field(hydro, spec, coarse_w, coarse_h, None)
+    m_f, t_f = render._lake_depth_field(hydro, spec, fine_w, fine_h)
+    m_c, t_c = render._lake_depth_field(hydro, spec, coarse_w, coarse_h)
     up = zoom(t_c, (t_f.shape[0] / t_c.shape[0], t_f.shape[1] / t_c.shape[1]), order=1)
     up = up[:t_f.shape[0], :t_f.shape[1]]
     both = m_f & (zoom(m_c.astype("float32"),
@@ -138,12 +138,12 @@ def test_vignette_composites_only_the_water_pixels():
     spec = _spec(water_depth=1.0)
     out_w, out_h = spec.pixel_size(150)
     hydro = render._load_hydro(REGION_DIR)
-    mask, _ = render._lake_depth_field(hydro, spec, out_w, out_h, None)
+    mask, _ = render._lake_depth_field(hydro, spec, out_w, out_h)
     water_frac = mask.mean()
     assert water_frac < 0.5, "fixture should be mostly land, or this proves nothing"
     img = Image.new("RGBA", (out_w, out_h), (200, 190, 170, 255))
     tracemalloc.start()
-    render._draw_lake_vignette(img, hydro, spec, out_w, out_h, None, 1.0)
+    render._draw_lake_vignette(img, hydro, spec, out_w, out_h, 1.0)
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     sheet_rgba = out_w * out_h * 4
@@ -168,7 +168,7 @@ def test_depth_field_stays_bounded_in_memory():
 
     render.distance_transform_edt = spy
     try:
-        render._lake_depth_field(hydro, spec, out_w, out_h, None)
+        render._lake_depth_field(hydro, spec, out_w, out_h)
     finally:
         render.distance_transform_edt = real
     gpp = (spec.crop[2] - spec.crop[0]) / out_w
@@ -373,7 +373,7 @@ def test_a_playa_is_drawn_as_pale_ground_never_as_water():
     m = Image.new("1", (out_w, out_h), 0)
     d = ImageDraw.Draw(m)
     for pan in render._load_playa(PLAYA_REGION)["playas"]:
-        pts = [render._crs_to_px_oblique(x, y, spec, out_w, out_h, None)
+        pts = [render._crs_to_px(x, y, spec.crop, out_w, out_h)
                for x, y, *_ in pan["coords"]]
         if len(pts) >= 3:
             d.polygon(pts, fill=1)
@@ -454,7 +454,7 @@ def test_the_stipple_grain_does_not_move_with_the_crop_scale():
         m = Image.new("1", (out_w, out_h), 0)
         d = ImageDraw.Draw(m)
         for pan in render._load_playa(PLAYA_REGION)["playas"]:
-            p = [render._crs_to_px_oblique(x, y, spec, out_w, out_h, None)
+            p = [render._crs_to_px(x, y, spec.crop, out_w, out_h)
                  for x, y, *_ in pan["coords"]]
             if len(p) >= 3:
                 d.polygon(p, fill=1)
@@ -505,7 +505,7 @@ def test_the_pan_edge_is_broken_not_continuous():
     out_w, out_h = spec.pixel_size(150)
     rings = []
     for pan in render._load_playa(PLAYA_REGION)["playas"]:
-        pts = [render._crs_to_px_oblique(x, y, spec, out_w, out_h, None)
+        pts = [render._crs_to_px(x, y, spec.crop, out_w, out_h)
                for x, y, *_ in pan["coords"]]
         if len(pts) >= 3:
             rings.append(pts)

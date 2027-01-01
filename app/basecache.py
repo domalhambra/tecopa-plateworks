@@ -15,9 +15,7 @@ deliberately kept next to the painter whose inputs it describes. The two run as
 separate instances with separate budgets because their entries differ by ~50x in size
 and nothing is gained by making them compete for one.
 
-Bounded by BYTES, not entry count: an entry swings ~20x between a 96 dpi draft and a
-200 dpi refine of a High-relief sheet, because the plan-oblique context carries a
-padded elevation and winner buffer several times the size of the sheet itself.
+Bounded by BYTES, not entry count: a 200 dpi refine is over four times its 96 dpi draft.
 
 Process-local on purpose, the same posture as jobs.ThreadJobQueue. A shared or
 cross-process cache would first have to upgrade render._plate_fingerprint from an mtime
@@ -36,19 +34,10 @@ log = logging.getLogger("tecopa.basecache")
 #
 #              96 dpi draft   200 dpi refine
 #   plain          16 MB            69 MB     <-  85 MB for the pair
-#   High relief    59 MB           254 MB     <- 312 MB for the pair
 #
-# The first default was 256 MB, chosen against an estimate of a single ~280 MB entry.
-# That was the wrong quantity to size against, and the effect was severe rather than
-# marginal: the High-relief refine entry fits on its own, so nothing looked broken, but
-# it leaves no room for its own 96 dpi draft. The two tiers then evict each other every
-# single step and the drag gets NOTHING. Measured over a three-position drag of one
-# route-ink knob: 0 hits out of 4 possible at 256 MB, 4 of 4 at 512 MB -- 101s against
-# 47s for the same work.
-#
-# 512 MB clears the 312 MB pair with room for a second composition's draft, and stays
-# modest next to the ~2.2 GB the 200 dpi High-relief render itself peaks at, so it does
-# not change the app's memory class. TECOPA_BASE_CACHE_MB=0 still disables it outright.
+# 512 MB holds several compositions' pairs. A budget that holds one tier and not the
+# other is the failure to avoid: the two then evict each other on every step of a drag
+# and nothing ever hits. TECOPA_BASE_CACHE_MB=0 disables it outright.
 DEFAULT_MB = 512
 
 # The route-ink cache's budget (render.ink_cache_key), which the same store backs.

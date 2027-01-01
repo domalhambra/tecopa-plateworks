@@ -262,20 +262,6 @@ def test_occupancy_of_a_bleed_sheet_reports_its_trim():
     assert occ.size_px == (w, h) and occ.trim_px == (b, b, w - b, h - b)
 
 
-def test_occupancy_follows_the_route_under_high_relief():
-    # the route under the plan-oblique warp: the cheap context must register exactly
-    # with the painted one
-    spec = _region_spec(oblique=0.8)
-    dpi = 12
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
-    _, ctx, _ = render._paint_terrain(spec, dpi, REGION_DIR, _cfg(), hydro={"lakes": [], "rivers": []})
-    assert ctx is not None
-    cheap = render._oblique_ctx(spec, dpi, REGION_DIR, _cfg())
-    assert np.array_equal(cheap.winner, ctx.winner) and cheap.s == ctx.s
-    flat = render.occupancy(replace(spec, oblique=0.0), REGION_DIR, dpi, cfg=_cfg())
-    assert not np.array_equal(occ.route, flat.route)              # the warp moved the route
-
-
 # --- final fix A1: place names keep out from under open-ground photo boxes ---------------
 
 def _boxed_sheet(tmp_path, **kw):

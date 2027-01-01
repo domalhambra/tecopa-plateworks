@@ -196,19 +196,17 @@ def test_polyline_projection_matches_the_per_vertex_form():
         track = (np.column_stack([rng.uniform(crop[0] - 1e4, crop[2] + 1e4, n),
                                   rng.uniform(crop[1] - 1e4, crop[3] + 1e4, n)])
                  if n else np.zeros((0, 2)))
-        dx, dy = float(rng.integers(0, 400)), float(rng.integers(0, 400))
-        want = [(px + dx, py + dy) for px, py in
-                (render._crs_to_px(x, y, crop, out_w, out_h) for x, y in track)]
-        assert render._polyline_px(track, crop, out_w, out_h, dx, dy) == want
+        want = [render._crs_to_px(x, y, crop, out_w, out_h) for x, y in track]
+        assert render._polyline_px(track, crop, out_w, out_h) == want
 
 
 def test_polyline_cache_returns_the_same_points_every_time():
     crop = (0.0, 0.0, 1000.0, 2000.0)
     tracks = [np.array([[10.0, 20.0], [900.0, 1900.0]]), np.zeros((0, 2))]
-    cache = render._PolylineCache(tracks, crop, 100, 200, 3.0, 4.0)
+    cache = render._PolylineCache(tracks, crop, 100, 200)
     first = cache.points(0)
     assert cache.points(0) == first
-    assert first == render._polyline_px(tracks[0], crop, 100, 200, 3.0, 4.0)
+    assert first == render._polyline_px(tracks[0], crop, 100, 200)
     assert cache.points(1) == []
 
 

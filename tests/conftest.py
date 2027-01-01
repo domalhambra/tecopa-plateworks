@@ -172,7 +172,7 @@ import pytest  # noqa: E402
 
 # Modules that are render-bound end to end — every test renders, so mark the whole file.
 _SLOW_MODULES = {
-    "test_editions", "test_oblique", "test_timelapse", "test_credit_and_names",
+    "test_editions", "test_timelapse", "test_credit_and_names",
     "test_labels", "test_render", "test_wallpaper_api",
     "test_output_fitness", "test_wallpaper", "test_panel_render",
     "test_orderpreview_render", "test_render_memory",

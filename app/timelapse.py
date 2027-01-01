@@ -148,7 +148,7 @@ def render_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=None,
     # (a strict no-op at bleed 0 -> the film stays byte-identical to before).
     paint, trim = render.sheet_geometry(spec, dpi)
     out_w, out_h = paint.pixel_size(dpi)
-    base_rgb, lum, ctx = render._paint_base(paint, dpi, region_dir, cfg, hydro=hydro,
+    base_rgb, lum = render._paint_base(paint, dpi, region_dir, cfg, hydro=hydro,
                                             labels=labels, trim=trim)
     # DEM-derived Journey Light layers (None unless the knob is on): pure functions of the
     # spec + plate, so one computation serves every frame and the last frame stays
@@ -158,12 +158,9 @@ def render_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=None,
     if plan is None:
         plan = frame_plan(spec)
     for groups in plan:
-        # ctx (the plan-oblique warp) is a pure function of the spec + plate, so one
-        # ctx serves every frame and the last frame stays pixel-equal to the still.
-        img = render._paint_journey(base_rgb, paint, out_w, out_h, dpi, groups=groups,
-                                    ctx=ctx, track_colors=track_colors)
+        img = render._paint_journey(base_rgb, paint, out_w, out_h, dpi, groups=groups, track_colors=track_colors)
         yield render._paint_overlays(img, spec, lum, out_w, out_h, dpi,
-                                     watermark=False, ctx=ctx, profile=profile,
+                                     watermark=False, profile=profile,
                                      paint=paint, trim=trim)
 
 
@@ -233,21 +230,20 @@ def progressive_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=Non
     # canvas the base was painted on; furniture measures from the trim box (no-op at 0).
     paint, trim = render.sheet_geometry(spec, dpi)
     out_w, out_h = paint.pixel_size(dpi)
-    base_rgb, lum, ctx = render._paint_base(paint, dpi, region_dir, cfg, hydro=hydro,
+    base_rgb, lum = render._paint_base(paint, dpi, region_dir, cfg, hydro=hydro,
                                             labels=labels, trim=trim)
     for partial in progressive_reveal(paint, n_frames):
         # partials differ only in tracks/track_days; the warp ctx is geometry-only,
         # so the base's ctx is exact for every partial (and the closing full frame).
-        img = render._paint_journey(base_rgb, partial, out_w, out_h, dpi, ctx=ctx)
+        img = render._paint_journey(base_rgb, partial, out_w, out_h, dpi)
         yield render._paint_overlays(img, partial, lum, out_w, out_h, dpi,
-                                     watermark=False, ctx=ctx, paint=partial, trim=trim)
+                                     watermark=False, paint=partial, trim=trim)
 
 
 # ---- Journey Light film (v1.9): the sun travels with the hike (share-twins only) ----
 # A moving sun changes the relief every frame, so this recomputes the base per frame (~N x
 # the cost of the archival film's paint-base-once) -- deliberately confined to the WebP/MP4
-# share twins, never the reprintable archival APNG. Frame-invariant elevation means the
-# oblique ctx still holds still, so the picture warps and lights coherently.
+# share twins, never the reprintable archival APNG.
 
 def time_reveal(spec: CompositionSpec, track_times, n_frames: int,
                 include_leader: bool = True) -> list:
@@ -307,8 +303,7 @@ def journey_light_frames(spec: CompositionSpec, track_times, anchor, dpi: int,
     """The Journey Light film: the line grows while the sun travels with the hike. Diurnal
     (single long day) reveals by real time under a sun that walks the journey's own hours;
     seasonal (multi-day) reveals by point budget under a sun that drifts across the dates.
-    Recomputes the base per frame with that frame's sun (the N x cost); the frame-invariant
-    oblique ctx keeps the warp coherent. Yields RGB frames -- WebP/MP4 encode only."""
+    Recomputes the base per frame with that frame's sun (the N x cost). Yields RGB frames -- WebP/MP4 encode only."""
     spec.validate(dpi)
     if cfg is None:
         with open(os.path.join(region_dir, "region.json")) as f:
@@ -326,14 +321,14 @@ def journey_light_frames(spec: CompositionSpec, track_times, anchor, dpi: int,
     for fspec0, (az, alt) in zip(reveal, schedule):
         fspec = dataclasses.replace(fspec0, light_mode="journey",
                                     sun_azimuth_deg=az, sun_altitude_deg=alt)
-        base_rgb, lum, ctx = render._paint_base(fspec, dpi, region_dir, cfg,
+        base_rgb, lum = render._paint_base(fspec, dpi, region_dir, cfg,
                                                 hydro=hydro, labels=labels, trim=trim)
         tcolors = render._track_color_arrays(fspec, region_dir, cfg)
         prof = render._profile_data(fspec, region_dir, cfg)
-        img = render._paint_journey(base_rgb, fspec, out_w, out_h, dpi, ctx=ctx,
+        img = render._paint_journey(base_rgb, fspec, out_w, out_h, dpi,
                                     track_colors=tcolors)
         yield render._paint_overlays(img, fspec, lum, out_w, out_h, dpi,
-                                     watermark=False, ctx=ctx, profile=prof,
+                                     watermark=False, profile=prof,
                                      paint=fspec, trim=trim)
 
 

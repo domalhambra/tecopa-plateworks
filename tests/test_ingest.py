@@ -217,7 +217,7 @@ def test_loads_dummy_fixture():
         assert (t.coords[:, 0] > 100000.0).all()      # eastings in metres, not degrees
 
 
-# ---- waypoints: the cap is loud, and every one is a mark (viewshed wash) ----
+# ---- waypoints: the cap is loud, and every one is a mark ----
 
 def _gpx_waypoints(n, name="W"):
     """n distinct in-region waypoints on a grid ~100 m apart, so none collapses."""
@@ -228,8 +228,8 @@ def _gpx_waypoints(n, name="W"):
             f'xmlns="http://www.topografix.com/GPX/1/1">{rows}</gpx>').encode()
 
 def test_every_loaded_waypoint_is_a_mark():
-    from app.ingest import load_waypoints
-    wpts = load_waypoints(_gpx_waypoints(3), REGION)
+    from app.ingest import scan_waypoints
+    wpts = scan_waypoints(_gpx_waypoints(3), REGION).spots
     assert len(wpts) == 3 and all(w["mark"] is True for w in wpts)
 
 def test_the_waypoint_cap_is_a_real_collector_not_a_phone_dump():
@@ -237,12 +237,10 @@ def test_the_waypoint_cap_is_a_real_collector_not_a_phone_dump():
     assert MAX_WAYPOINTS == 1000
 
 def test_over_the_waypoint_cap_is_counted():
-    from app.ingest import MAX_WAYPOINTS, load_waypoints, scan_waypoints
+    from app.ingest import MAX_WAYPOINTS, scan_waypoints
     data = _gpx_waypoints(MAX_WAYPOINTS + 5)
     scan = scan_waypoints(data, REGION, "w.gpx")
     assert len(scan.spots) == 1000 and scan.over_cap == 5
-    # the existing entry point is unchanged: still a plain list, same first 1,000
-    assert load_waypoints(data, REGION, "w.gpx") == scan.spots
 
 def test_at_the_waypoint_cap_nothing_is_left_out():
     from app.ingest import MAX_WAYPOINTS, scan_waypoints

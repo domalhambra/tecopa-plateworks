@@ -13,18 +13,6 @@ from app.sizes import DIGITAL
 
 FILE = "email.txt"
 SUBJECT = "Your Tecopa Plateworks poster, order {number}"
-WASH_PARAGRAPH = (
-    "The page for each size shows your map twice, side by side: as it is, and with your "
-    "pins and the ground they can see. Ground out of their sight is toned down. It's line "
-    "of sight over bare ground, so it ignores trees and buildings. Reply and tell me which "
-    "one you'd like.")
-WASH_PHOTOS_TOO = (
-    "Your photos count as pins too. They only get their places when the proof is made, so "
-    "it can show more ground in sight than these pages do.")
-WASH_PHOTOS_PROOF = (
-    "Your photos mark places on the map, and the proof will tone down the ground that "
-    "can't be seen from them. It's line of sight over bare ground, so it ignores trees and "
-    "buildings. If you'd rather have the plain map, just say so.")
 
 _COLS = {
     (False, False): ("price", "link"), (True, False): ("next_price", "next_link"),
@@ -63,8 +51,6 @@ def email_text(order: Order, entries: Sequence[Mapping[str, Any]],
                rows: Mapping[str, Mapping[str, str]]) -> str:
     """The email draft. Callers check `missing` first."""
     first = order.client.split()[0] if order.client.split() else ""
-    has_wash = any(e["offered"] and e.get("wash_image") for e in entries)
-    has_photos = bool(order.viewshed > 0 and order.photo_files())
     has_set = any(e["offered"] and int(e.get("panels", 1)) > 1 for e in entries)
 
     def size_line(key: str) -> str:
@@ -77,9 +63,6 @@ def email_text(order: Order, entries: Sequence[Mapping[str, Any]],
 
     # One paragraph per line: HEY wraps paragraphs itself.
     extra = [p for cond, p in (
-        (has_wash, WASH_PARAGRAPH),
-        (has_wash and has_photos, WASH_PHOTOS_TOO),
-        (not has_wash and has_photos, WASH_PHOTOS_PROOF),
         (order.returning, "Good to see your tracks again. Since this isn't your first "
                           "poster, these are the next-year prices."),
         (order.member, "As a member at plateworks.org, your shipping is on me: the print "

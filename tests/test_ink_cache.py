@@ -46,9 +46,9 @@ def _spec(n_journeys=3, share_day=False, **kw):
     return dataclasses.replace(s, tracks=tracks, track_days=days)
 
 
-def _layers(spec, ctx=None):
+def _layers(spec):
     return list(render._ink_layers(spec, *spec.pixel_size(DPI), DPI,
-                                   render._journey_groups(spec), ctx=ctx,
+                                   render._journey_groups(spec),
                                    track_colors=render._track_color_arrays(
                                        spec, REGION_DIR, _cfg())))
 
@@ -142,13 +142,11 @@ def test_every_unmasked_spec_field_changes_the_ink_key():
 
 
 def test_the_terrain_knobs_reach_the_ink_key_through_the_base_key():
-    """The ink layer is not terrain-free: under High relief every coverage raster is
-    warped through the oblique context, which is a pure function of the terrain. Folding
-    the base key in covers that -- and the crop, the dpi and the plate -- in one move,
-    and it is the safe direction anyway (a terrain knob is a base miss, so the render is
-    slow regardless of what the ink cache does)."""
+    """Folding the base key in covers the crop, the dpi and the plate in one move. It is
+    the safe direction: a terrain knob is a base miss, so the render is slow regardless
+    of what the ink cache does."""
     s = _spec()
-    for field in ("shadow_strength", "oblique", "contours"):
+    for field in ("shadow_strength", "contours"):
         assert _key(_perturb(s, field)) != _key(s), f"{field} must reach the ink key"
     assert _key(s, dpi=96) != _key(s, dpi=200)
 
@@ -162,10 +160,9 @@ def test_the_halo_is_keyed_on_whether_it_is_zero_not_on_its_value():
 
 
 @pytest.mark.parametrize("name", sorted(_MASK_INK_CASES := {
-    "flat": {"oblique": 0.0},
-    "oblique": {"oblique": 0.5},
-    "weave": {"oblique": 0.0, "track_weave": True},
-    "colour": {"oblique": 0.0, "track_color_by": "elevation"},
+    "flat": {},
+    "weave": {"track_weave": True},
+    "colour": {"track_color_by": "elevation"},
 }))
 def test_every_masked_field_leaves_the_ink_byte_identical(name):
     """The mask's real safety claim, tested against the painter rather than itself.
@@ -175,12 +172,9 @@ def test_every_masked_field_leaves_the_ink_byte_identical(name):
     every raster must be unmoved. A wrong entry here is a stale route under a fresh
     sheet -- a proof that stopped predicting the print."""
     spec = _spec(**_MASK_INK_CASES[name])
-    ctx = None
-    if spec.oblique:
-        _, ctx, _ = render._paint_terrain(spec, DPI, REGION_DIR, _cfg())
-    want = _layers(spec, ctx)
+    want = _layers(spec)
     for field in render.INK_KEY_MASK_ALWAYS:
-        assert _same_layers(_layers(_perturb(spec, field), ctx), want), (
+        assert _same_layers(_layers(_perturb(spec, field)), want), (
             f"{field} is masked but MOVES THE ROUTE INK -- the cache would serve a "
             f"stale layer for it. Remove it from INK_KEY_MASK_ALWAYS.")
 
@@ -198,7 +192,7 @@ def test_the_route_fields_left_in_the_key_really_do_move_the_ink():
             spec_c = _spec(track_color_by="elevation")
             assert not _same_layers(_layers(_perturb(spec_c, field)), _layers(spec_c))
             continue
-        assert not _same_layers(_layers(_perturb(spec, field), None), want), (
+        assert not _same_layers(_layers(_perturb(spec, field)), want), (
             f"{field} is in the ink key but does not move the ink -- it could be masked")
 
 
@@ -207,8 +201,6 @@ def test_the_route_fields_left_in_the_key_really_do_move_the_ink():
 INK_MATRIX = {
     "plain": {},
     "weave": {"track_weave": True},
-    "oblique": {"oblique": 0.5},
-    "oblique_weave": {"oblique": 0.5, "track_weave": True},
     "colour": {"track_color_by": "elevation"},
     "no_halo": {"track_halo": 0.0},
     "one_journey": {"n_journeys": 1},

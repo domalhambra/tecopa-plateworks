@@ -102,7 +102,7 @@ _OK_CROP = (430000.0, 4345000.0, 484000.0, 4417000.0)   # clears the zoom cap at
 @pytest.mark.parametrize("kw,names", [
     ({"print_w_in": "18"}, "print_w_in"), ({"print_h_in": None}, "print_h_in"),
     ({"native_resolution_m": "10"}, "native_resolution_m"),
-    ({"oblique": True}, "oblique"), ({"soft_light": False}, "soft_light"),
+    ({"haze_strength": True}, "haze_strength"), ({"soft_light": False}, "soft_light"),
     ({"track_width_pt": "2.6"}, "track_width_pt"), ({"title_pt": [9]}, "title_pt"),
     ({"seed": 7.5}, "seed"), ({"seed": True}, "seed"),
     ({"title_text": ["a"]}, "title_text"), ({"region_id": 5}, "region_id"),
@@ -124,6 +124,6 @@ def test_the_number_types_a_real_spec_holds_all_pass():
     # render path and the wallpaper presets put on a spec
     s = CompositionSpec(**base_kwargs(
         crop=tuple(np.float64(c) for c in _OK_CROP), print_w_in=18, print_h_in=np.float64(24),
-        native_resolution_m=np.int64(10), oblique=np.float32(0.5), seed=np.int64(7),
+        native_resolution_m=np.int64(10), soft_light=np.float32(0.5), seed=np.int64(7),
         contours=np.bool_(True), track_days=None, title_text="x" * 200))
     assert s.validate(dpi=300) is s

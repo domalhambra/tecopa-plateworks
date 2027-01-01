@@ -56,12 +56,12 @@ STYLE_BOUNDS = {
     "track_width_pt": (0.8, 6.0), "track_halo": (0.0, 0.9),
     "marker_diameter_in": (0.1, 0.5), "marker_ring": (0.0, 0.25),
     "furniture_scale": (0.6, 1.6), "terrain_depth": (0.0, 1.5),
-    "shadow_strength": (0.0, 1.0), "oblique": (0.0, 1.0),
+    "shadow_strength": (0.0, 1.0),
     "sun_azimuth_deg": (0.0, 360.0),
     "sun_altitude_deg": (8.0, 80.0),    # the floor keeps the cast shadows bounded
     "golden_strength": (0.0, 1.0), "profile_height_in": (0.0, 2.5),
     "soft_light": (0.0, 1.0), "haze_strength": (0.0, 1.0),
-    "water_depth": (0.0, 1.0), "viewshed": (0.0, 1.0)}
+    "water_depth": (0.0, 1.0)}
 RANGES = {**STYLE_BOUNDS, "bleed_in": (0.0, BLEED_MAX_IN), "edition": (1, EDITION_MAX),
           "top_clear_frac": (0.0, 0.35), "bottom_clear_frac": (0.0, 0.35)}
 
@@ -148,7 +148,6 @@ class CompositionSpec:
     # Terrain. 0 turns each of these off.
     terrain_depth: float = 1.0
     shadow_strength: float = 0.5
-    oblique: float = 0.0                    # stands the relief up the sheet
 
     # The sheet. A wallpaper's print size is its pixels over its ppi.
     output_kind: OutputKind = "print"
@@ -175,7 +174,6 @@ class CompositionSpec:
 
     soft_light: float = 0.0
     haze_strength: float = 0.0
-    viewshed: float = 0.0                   # quiets ground the marks cannot see
     water_depth: float = 0.0                # from distance to shore: the DEM has no soundings
     dry_lakes: bool = False
 

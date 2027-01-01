@@ -62,17 +62,11 @@ export const state = {
     furniture: 1.0,       // multiplier on the automatic sheet-size furniture scale
     terrain: 1.0,         // multiplier on the scale-keyed terrain-depth pass
     shadow: 0.5,          // cast-shadow + sky-occlusion strength ("Blender relief")
-    oblique: 0.0,         // High relief: plan-oblique stand-up terrain; 0 = flat sheet
     // Looks (v1.13): the MDOW blend and the Imhof haze, as deliberate knobs. SUBTLE-ON
     // for NEW posters only — the server default is 0, so an old file stays plain and a
     // continued poster restores its own stored values (the labelPlace precedent).
     softLight: 0.35,      // flanking-light blend weight around the principal azimuth
     haze: 0.15,           // how far the low ground sinks into the cool atmosphere
-    // The viewshed wash: OFF for new posters too (unlike the Looks above). The spec holds
-    // one number, 0 for off; the studio holds the switch and the strength apart so a flip
-    // back keeps the strength, and api.js sends 0 while the switch is off.
-    viewshedOn: false,    // quiet the ground the poster's marks cannot see
-    viewshed: 0.6,        // how far, once the switch is on
     // Water (v1.14). waterDepth is subtle-on for NEW posters like the Looks knobs.
     // dryLakes is on too: a plate with no playa.json (scripts/bake_playa.py) paints
     // nothing, so the default costs a plate without playa nothing.
@@ -164,8 +158,8 @@ export function setField(path, value, opts = {}) {
 const SNAPSHOT_PATHS = [
   'title', 'contours', 'compass', 'biome', 'labels',
   'style.width', 'style.halo', 'style.color', 'style.marker', 'style.ring',
-  'style.photoStyle', 'style.furniture', 'style.terrain', 'style.shadow', 'style.oblique',
-  'style.softLight', 'style.haze', 'style.viewshedOn', 'style.viewshed',
+  'style.photoStyle', 'style.furniture', 'style.terrain', 'style.shadow',
+  'style.softLight', 'style.haze',
   'style.waterDepth', 'style.dryLakes',
   'style.lightMode', 'style.sunHour', 'style.golden', 'style.profile', 'style.profileHeight',
   'style.trackColorBy', 'style.labelPlace', 'style.trackWeave',

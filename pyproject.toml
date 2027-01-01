@@ -39,7 +39,6 @@ extend-exclude = [      # LEGACY, for ruff
     "app/render.py",
     "app/solar.py",
     "app/timelapse.py",
-    "app/viewshed.py",
     "app/wallpaper.py",
     "marketing/build_deploy.py",
     "region_prep.py",
@@ -130,7 +129,6 @@ module = [
     "app.render",
     "app.solar",
     "app.timelapse",
-    "app.viewshed",
     "app.wallpaper",
 ]
 

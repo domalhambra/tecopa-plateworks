@@ -1,19 +1,17 @@
 # app/render.py
 from __future__ import annotations
-import collections, functools, hashlib, json, math as _m, os, threading
+import functools, hashlib, json, math as _m, os, threading
 from dataclasses import dataclass, replace
-from typing import NamedTuple
 import numpy as np
 import rasterio
 from rasterio.windows import from_bounds
 from rasterio.enums import Resampling
-from rasterio.transform import Affine
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
 from app.spec import CompositionSpec, OffDemError, year_span as spec_year_span
 from app.relief import (shaded_relief, grain, TEXTURE_RADIUS_M, VALLEY_RADIUS_M,
                         _fill_nan, _resize_to, _bands, _fits)
-from app import marks, provenance, serialize, viewshed
+from app import provenance, serialize
 from app import panels as panel_geo
 
 MARGIN_FRAC = 0.06   # read a little past the crop so shadows entering the frame are correct
@@ -27,33 +25,6 @@ MAX_OFFDEM_NAN_FRAC = 0.01
 # coverage verdict (invariant 1). Measuring on the DPI-scaled render window let a crop
 # marginally overhanging the DEM pass the proof yet be rejected at the final.
 OFFDEM_PROBE_PX = 384
-
-# ---- High relief (v1.8, plan-oblique terrain after Jenny/Patterson): every point on
-# the sheet shears up-sheet by its elevation, y' = y - s*(z - z_floor), with true
-# painter's-algorithm occlusion -- mountains stand out of the sheet while north stays
-# up and E-W geometry stays planimetric (a shear, not a rotation). The knob is
-# spec.oblique (0..1); 0 is a strict no-op (the classic top-down sheet). The shear s
-# is sized so the HIGHEST ground in view rises exactly oblique * OBLIQUE_MAX_FRAC of
-# the sheet height -- perceptually consistent from a valley crop to a county sheet,
-# and it bounds the extra southern DEM band that shears into view (a fixed
-# dimensionless shear would be invisible at county scale and sheet-swallowing at
-# corridor scale). z_floor/z_max come from a FIXED probe grid over crop + band (the
-# off-DEM probe pattern), so s is DPI-independent: proof == final (invariant 1).
-OBLIQUE_MAX_FRAC = 0.12         # max stand-up at knob 1 = this fraction of sheet height
-OBLIQUE_MIN_RANGE_M = 1.0       # flatter than this across the probe: shear degenerates to 0
-OBLIQUE_WALL_SHADE = 0.62       # steep south-face ("wall") brightness floor -- south
-                                # faces get no direct sun under the NW light
-OBLIQUE_WALL_SLOPE_LO = 1.0     # terrain grade (dz per ground metre) where walls start shading
-OBLIQUE_WALL_SLOPE_HI = 3.0     # fully shaded wall by this grade
-OBLIQUE_GHOST_ALPHA = 0.25      # hidden-line honesty: route ink occluded by standing
-                                # terrain stays as a faint ghost, never vanishes
-OBLIQUE_SYMBOL_GHOST = 0.4      # ghost factor for occluded point symbols (pins,
-                                # markers). Higher than the route's: symbols composite
-                                # linearly while track coverage still passes through
-                                # the exponential ink curve, so these print similar
-OBLIQUE_OCCL_TOL_FRAC = 0.004   # an occluder must sit more than this fraction of the
-                                # sheet height nearer (souther) to count -- sheet-
-                                # relative so ghost verdicts agree across DPIs
 
 # ---- track cartography (V1-10 hybrid, approved by Dom): a pronounced desert-gold
 # route on a light paper halo. The halo is the mapping-app legibility move: it always
@@ -266,34 +237,28 @@ def _shadow_res_m(spec):
     """Ground metres per shadow-grid sample. A pure function of the spec."""
     return (spec.crop[2] - spec.crop[0]) / (spec.print_w_in * SHADOW_GRID_SPI)
 
-def _padded_bounds(crop, out_w, out_h, pad_x, pad_top, pad_bot):
-    """CRS bounds of the crop grown by integer-pixel pads (top = north = crop[3] side,
-    bottom = south = crop[1] side). One definition shared by the DEM and landcover
-    reads, so the two windows register by construction at any pad asymmetry."""
+def _padded_bounds(crop, out_w, out_h, pad_x, pad_y):
+    """CRS bounds of the crop grown by integer-pixel pads. One definition shared by the
+    DEM and landcover reads, so the two windows register by construction."""
     gx = (crop[2] - crop[0]) / out_w; gy = (crop[3] - crop[1]) / out_h
-    return (crop[0] - pad_x*gx, crop[1] - pad_bot*gy,
-            crop[2] + pad_x*gx, crop[3] + pad_top*gy)
+    return (crop[0] - pad_x*gx, crop[1] - pad_y*gy,
+            crop[2] + pad_x*gx, crop[3] + pad_y*gy)
 
-def _read_window(region_dir, cfg, crop, out_w, out_h, extra_south_px=0):
+def _read_window(region_dir, cfg, crop, out_w, out_h):
     """Read the DEM for the crop (plus a margin) at the output resolution.
-    rasterio picks the right overview level for us (the image pyramid).
-
-    extra_south_px grows the BOTTOM pad only: the plan-oblique shear moves content
-    up-sheet, so ground south of the crop (and nothing north of it) can shear into
-    view. At 0 the window is bit-identical to the symmetric-pad read."""
+    rasterio picks the right overview level for us (the image pyramid)."""
     # Pad by an INTEGER number of output pixels and derive the big bounds from that
     # pad, so the trimmed central window maps to the crop exactly at every DPI
     # (a continuous margin + round() leaves a sub-pixel terrain/track offset).
     pad_x = round(out_w * MARGIN_FRAC); pad_y = round(out_h * MARGIN_FRAC)
-    pad_bot = pad_y + int(extra_south_px)
-    big = _padded_bounds(crop, out_w, out_h, pad_x, pad_y, pad_bot)
+    big = _padded_bounds(crop, out_w, out_h, pad_x, pad_y)
     with rasterio.open(os.path.join(region_dir, cfg["dem_path"])) as ds:
         win = from_bounds(*big, transform=ds.transform)
         elev = ds.read(1, window=win,
-                       out_shape=(out_h + pad_y + pad_bot, out_w + 2*pad_x),
+                       out_shape=(out_h + 2*pad_y, out_w + 2*pad_x),
                        resampling=Resampling.bilinear, boundless=True, fill_value=np.nan)
     ground_per_px = (crop[2]-crop[0]) / out_w
-    return elev, pad_x, pad_y, pad_bot, ground_per_px
+    return elev, pad_x, pad_y, ground_per_px
 
 BIOME_EDGE_BLUR_PX96 = 1.6      # soften 30 m NLCD class edges (scaled by dpi)
 
@@ -306,13 +271,10 @@ def _biome_layers(region_dir, cfg, crop, pads, shape, dpi):
     if not os.path.exists(p):
         return None
     from app.relief import BIOME_TINT
-    # pads: (pad_x, pad_y) for the classic symmetric margin, or (pad_x, pad_top,
-    # pad_bot) when the plan-oblique south band grows the bottom read.
-    pad_x, pad_top, *rest = pads
-    pad_bot = rest[0] if rest else pad_top
-    out_h = shape[0] - pad_top - pad_bot
+    pad_x, pad_y = pads
+    out_h = shape[0] - 2 * pad_y
     out_w = shape[1] - 2 * pad_x
-    big = _padded_bounds(crop, out_w, out_h, pad_x, pad_top, pad_bot)
+    big = _padded_bounds(crop, out_w, out_h, pad_x, pad_y)
     with rasterio.open(p) as ds:
         win = from_bounds(*big, transform=ds.transform)
         lc = ds.read(1, window=win, out_shape=shape,
@@ -338,7 +300,7 @@ def _biome_layers(region_dir, cfg, crop, pads, shape, dpi):
 
 def _probe_dem(region_dir, cfg, rect):
     """Sample the DEM over `rect` (CRS metres) on a fixed probe grid so the values do
-    not depend on the render DPI (the off-DEM / shear verdicts must be identical at
+    not depend on the render DPI (the off-DEM verdict must be identical at
     proof and final -- invariant 1). Nearest resampling: presence and coarse level,
     not interpolated detail. Returns None for an empty rect."""
     cw, ch = rect[2] - rect[0], rect[3] - rect[1]
@@ -474,39 +436,23 @@ def _track_color_arrays(spec, region_dir, cfg):
             out.append(cols)
     return out
 
-def _track_color_field(spec, track_colors, out_w, out_h, width_px, ctx, pts=None):
+def _track_color_field(spec, track_colors, out_w, out_h, width_px, pts=None):
     """Sheet-space per-pixel ink COLOR for track coloring: each segment drawn in its
-    vertex colour over a swatch background, then (under the plan-oblique warp) gathered
-    through the SAME winner buffer as _coverage, so the colour drapes with the ribbon.
+    vertex colour over a swatch background.
     Returns (out_h, out_w, 3) float 0..1 -- the per-pixel 'ink' the composite blends."""
-    if ctx is None:
-        w, h, dx, dy = out_w, out_h, 0.0, 0.0
-    else:
-        w = out_w + 2 * ctx.pad_x
-        h = out_h + ctx.pad_top + ctx.pad_bot
-        dx, dy = float(ctx.pad_x), float(ctx.pad_top)
     base_swatch = tuple(int(c) for c in spec.track_rgb)
-    colimg = Image.new("RGB", (w, h), base_swatch)
+    colimg = Image.new("RGB", (out_w, out_h), base_swatch)
     dd = ImageDraw.Draw(colimg)
     wpx = max(1, width_px)
     if pts is None:
-        pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h, dx, dy)
+        pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h)
     for i in range(len(spec.tracks)):
         cols = track_colors[i]
         line = pts.points(i)
         for k in range(len(line) - 1):
             c = tuple(int(v) for v in cols[min(k + 1, len(cols) - 1)])
             dd.line([line[k], line[k + 1]], fill=c, width=wpx, joint="curve")
-    field = np.asarray(colimg, np.float32) / 255.0
-    if ctx is None:
-        return field
-    Hp = field.shape[0]
-    win = ctx.winner[ctx.pad_top:ctx.pad_top + ctx.out_h,
-                     ctx.pad_x:ctx.pad_x + ctx.out_w]
-    cols_ix = np.arange(ctx.pad_x, ctx.pad_x + ctx.out_w)[None, :]
-    gathered = field[np.clip(win, 0, Hp - 1), cols_ix]
-    swatch = np.array(base_swatch, np.float32) / 255.0
-    return np.where((win >= 0)[..., None], gathered, swatch[None, None, :]).astype(np.float32)
+    return np.asarray(colimg, np.float32) / 255.0
 
 def _profile_data(spec, region_dir, cfg):
     """(distance_m, elev_m) sampled along the whole journey (tracks concatenated in
@@ -525,217 +471,48 @@ def _profile_data(spec, region_dir, cfg):
     elev = _sample_dem_elev(region_dir, cfg, coords)
     return np.concatenate(dists), elev
 
-def _offdem_fraction(region_dir, cfg, crop, south_extend_m=0.0):
+def _offdem_fraction(region_dir, cfg, crop):
     """Fraction of the crop (margin excluded) with no DEM coverage, on the fixed probe
-    grid. south_extend_m grows the probed rect southward: under the plan-oblique shear
-    that band is PAINTED ground (it shears up into the frame), so it must be real data
-    like the crop itself -- never invented terrain (invariant 5)."""
-    rect = (crop[0], crop[1] - max(0.0, south_extend_m), crop[2], crop[3])
-    probe = _probe_dem(region_dir, cfg, rect)
+    grid (invariant 5)."""
+    probe = _probe_dem(region_dir, cfg, crop)
     if probe is None:
         return 1.0
     return float(np.isnan(probe).mean())
-
-def oblique_band_m(spec):
-    """Max plan-oblique up-sheet displacement in GROUND metres -- equally, the ground
-    depth of the southern band that can shear into view. A pure function of the spec
-    (no dpi anywhere), like _shadow_res_m: because the shear is sized so the probe's
-    highest ground rises exactly this far, the band is known before any probe."""
-    return spec.oblique * OBLIQUE_MAX_FRAC * (spec.crop[3] - spec.crop[1])
-
-def _oblique_shear(region_dir, cfg, spec):
-    """(s, z_floor) for the plan-oblique warp, or None when the knob is off or the
-    ground in view is too flat to stand up. s is the dimensionless shear (metres of
-    up-sheet shift per metre of elevation above z_floor); both derive from the fixed
-    probe over crop + southern band, so proof and final march the same projection."""
-    if spec.oblique <= 0:
-        return None
-    band = oblique_band_m(spec)
-    probe = _probe_dem(region_dir, cfg,
-                       (spec.crop[0], spec.crop[1] - band, spec.crop[2], spec.crop[3]))
-    if probe is None or np.isnan(probe).all():
-        return None                    # unreachable behind the off-DEM guard; belt+braces
-    z_floor = float(np.nanmin(probe)); z_max = float(np.nanmax(probe))
-    if z_max - z_floor < OBLIQUE_MIN_RANGE_M:
-        return None                    # a dead-flat crop has nothing to raise
-    return band / (z_max - z_floor), z_floor
-
-def oblique_south_extend_m(region_dir, cfg, spec):
-    """The southern DEM depth the shear actually consumes: the band when the crop has
-    real relief to raise, else 0 (a flat crop or the knob off -- no band is read, so
-    none is required). Both the render and the pre-enqueue off-DEM checks read this,
-    so a flat crop with the knob up never 422s in one place and renders in another."""
-    return oblique_band_m(spec) if _oblique_shear(region_dir, cfg, spec) is not None else 0.0
 
 def _crs_to_px(x, y, crop, out_w, out_h):
     px = (x - crop[0]) / (crop[2]-crop[0]) * out_w
     py = (crop[3] - y) / (crop[3]-crop[1]) * out_h
     return px, py
 
-def _polyline_px(track, crop, out_w, out_h, dx=0.0, dy=0.0):
+def _polyline_px(track, crop, out_w, out_h):
     """A whole polyline projected to sheet pixels as a list of (px, py) tuples --
     `_crs_to_px` for every vertex, done in numpy instead of a Python generator.
     The arithmetic is the same expression on the same float64 values, so the points
     are bit-identical; a route ribbon is rasterized four times per journey layer (ink,
     halo, and both worn widths) and once per film frame, so this is the hottest pure-
-    Python loop on the route path. `dx`/`dy` are the padded-grid offsets the oblique
-    path adds after projection, exactly as the scalar form did."""
+    Python loop on the route path."""
     a = np.asarray(track, dtype=float)
     if a.size == 0:                       # an empty track drew nothing before, either
         return []
-    px = (a[:, 0] - crop[0]) / (crop[2] - crop[0]) * out_w + dx
-    py = (crop[3] - a[:, 1]) / (crop[3] - crop[1]) * out_h + dy
+    px = (a[:, 0] - crop[0]) / (crop[2] - crop[0]) * out_w
+    py = (crop[3] - a[:, 1]) / (crop[3] - crop[1]) * out_h
     return list(zip(px.tolist(), py.tolist()))
 
 class _PolylineCache(dict):
     """Projected sheet points for a spec's tracks, memoized by index for ONE
-    (crop, out_w, out_h, dx, dy) geometry -- the lifetime of a single `_ink_tracks`
+    (crop, out_w, out_h) geometry -- the lifetime of a single `_ink_tracks`
     call, where the same tracks are re-projected for every coverage raster and every
     weave layer. Keyed by index because the geometry is fixed for the whole call."""
-    def __init__(self, tracks, crop, out_w, out_h, dx, dy):
+    def __init__(self, tracks, crop, out_w, out_h):
         super().__init__()
-        self._args = (tracks, crop, out_w, out_h, dx, dy)
+        self._args = (tracks, crop, out_w, out_h)
 
     def points(self, i):
         pts = self.get(i)
         if pts is None:
-            tracks, crop, out_w, out_h, dx, dy = self._args
-            pts = self[i] = _polyline_px(tracks[i], crop, out_w, out_h, dx, dy)
+            tracks, crop, out_w, out_h = self._args
+            pts = self[i] = _polyline_px(tracks[i], crop, out_w, out_h)
         return pts
-
-# ---- the plan-oblique warp (High relief). Geometry primer: numpy row 0 is the crop's
-# NORTH edge and rows grow southward, exactly like sheet py -- so "up-sheet" is a
-# SUBTRACTION from the row index, and the plan-oblique viewer (looking from the south)
-# sees far-to-near as ascending row order. The painter's algorithm is therefore one
-# ascending sweep where later (souther, nearer) rows overwrite earlier ones. ----
-
-@dataclass
-class ObliqueCtx:
-    """Everything the vector painters need to displace like the warped raster: the
-    shear itself, the padded elevation field to sample z from, and the winner buffer
-    (which source row each padded output pixel shows) for occlusion tests. Built once
-    per _paint_base, shared by every time-lapse frame (it is frame-invariant)."""
-    s: float              # dimensionless shear: up-sheet metres per metre of elevation
-    z_floor: float        # probe minimum over crop + southern band, metres
-    band_px: float        # max shift at this dpi (= oblique_band_m / gy) -- the clamp
-    gy: float             # ground metres per output pixel, vertical
-    elev: np.ndarray      # PADDED, NaN-repaired float32 elevation (the z sampler)
-    winner: np.ndarray    # PADDED int32: visible source row per output pixel (-1 = none)
-    pad_x: int
-    pad_top: int
-    pad_bot: int
-    out_w: int
-    out_h: int
-
-def _oblique_warp(rgb_pad, elev_fill, s, z_floor, gy, band_px):
-    """Shear the painted padded sheet up-sheet by elevation with painter's-algorithm
-    occlusion (a heightfield column render): sweep source rows north -> south, project
-    each to  d = y - shift(z),  span-fill the inclusive interval between consecutive
-    projections per column, and let later (nearer) rows overwrite. A span that grows
-    down-sheet is a visible south-facing face -- a "wall" -- and is shaded by its
-    terrain grade (south faces get no direct sun under the NW light); a span that
-    folds back is a north-facing back face, painted then overwritten by the nearer
-    surface that follows. Returns (warped uint8 rgb, winner int32), both padded-grid;
-    winner[d, x] is the source row that owns that output pixel (-1 where nothing
-    landed -- only ever below the trimmed sheet). Pure numpy, no RNG (invariant 3)."""
-    Hp, Wp = elev_fill.shape
-    out = np.zeros_like(rgb_pad)
-    winner = np.full((Hp, Wp), -1, dtype=np.int32)   # int32: a 120 MP sheet's rows
-                                                     # overflow int16
-    prev = None
-    prev_z = None
-    for y in range(Hp):
-        z = elev_fill[y]
-        shift = np.minimum(s * np.maximum(z - z_floor, 0.0) / gy, band_px)
-        cur = y - shift
-        if prev is None:
-            prev, prev_z = cur, z
-        # wall shade: keyed to the terrain grade dz/dground (gy * 1 row = the ground
-        # row spacing), so the shading is identical at any DPI. Gentle slopes pass
-        # untouched; only true steeps darken toward the wall floor.
-        grade = np.maximum(prev_z - z, 0.0) / gy
-        t = np.clip((grade - OBLIQUE_WALL_SLOPE_LO)
-                    / (OBLIQUE_WALL_SLOPE_HI - OBLIQUE_WALL_SLOPE_LO), 0.0, 1.0)
-        dark = 1.0 - (1.0 - OBLIQUE_WALL_SHADE) * (t * t * (3.0 - 2.0 * t))
-        color = np.rint(rgb_pad[y].astype(np.float32) * dark[:, None]).astype(np.uint8)
-        # the span this row paints, per column: the current projection d_cur ALWAYS,
-        # plus the connecting rows toward the previous projection but NOT d_prev
-        # itself (row y-1 already painted it with its own color). Chaining these
-        # half-open runs makes the projection of a connected column a connected,
-        # hole-free interval -- so occlusion is exact for a heightfield -- while a
-        # flat column (d_cur == d_prev + 1) paints exactly its own row: identity.
-        d_cur = np.rint(cur).astype(np.int64)
-        d_prev = np.rint(prev).astype(np.int64)
-        down = d_cur >= d_prev
-        lo = np.where(down, d_prev + 1, d_cur)        # down-sheet (wall/flat) vs up (riser)
-        hi = np.where(down, d_cur, d_prev - 1)
-        collapse = lo > hi                            # d_cur == d_prev: just paint d_cur
-        i0 = np.where(collapse, d_cur, lo)
-        length = np.where(collapse, 0, hi - lo)
-        # masked-k fill that shrinks to the still-active columns each step: total work
-        # is proportional to PAINTED pixels, so one tall cliff column never multiplies
-        # full-width work (and flat ground costs a single pass).
-        active = np.arange(Wp, dtype=np.int64)
-        k = 0
-        while active.size:
-            rows = i0[active] + k
-            inb = (rows >= 0) & (rows < Hp)
-            ra, ca = rows[inb], active[inb]
-            out[ra, ca] = color[ca]
-            winner[ra, ca] = y
-            k += 1
-            active = active[length[active] >= k]
-        prev, prev_z = cur, z
-    return out, winner
-
-def _shift_px_at(ctx, px, py):
-    """The warp's up-sheet shift (px, float) at a sheet point: bilinear z from the
-    padded elevation, then the SAME shear + clamp the raster sweep applies -- one z
-    source, one clip, so displaced vectors stay glued to the warped ground to
-    sub-pixel. Coordinates clamp to the padded grid (a far-off-sheet hydro vertex
-    samples the edge harmlessly; the in-frame filters still apply downstream)."""
-    r = min(max(py + ctx.pad_top, 0.0), ctx.elev.shape[0] - 1.0)
-    c = min(max(px + ctx.pad_x, 0.0), ctx.elev.shape[1] - 1.0)
-    r0, c0 = int(r), int(c)
-    r1, c1 = min(r0 + 1, ctx.elev.shape[0] - 1), min(c0 + 1, ctx.elev.shape[1] - 1)
-    fr, fc = r - r0, c - c0
-    z = (ctx.elev[r0, c0] * (1 - fr) * (1 - fc) + ctx.elev[r0, c1] * (1 - fr) * fc
-         + ctx.elev[r1, c0] * fr * (1 - fc) + ctx.elev[r1, c1] * fr * fc)
-    return min(ctx.s * max(float(z) - ctx.z_floor, 0.0) / ctx.gy, ctx.band_px)
-
-def _crs_to_px_oblique(x, y, spec, out_w, out_h, ctx):
-    """_crs_to_px, then the plan-oblique up-sheet displacement. ctx=None IS _crs_to_px
-    (the strict-no-op discipline every gated pass follows)."""
-    px, py = _crs_to_px(x, y, spec.crop, out_w, out_h)
-    if ctx is None:
-        return px, py
-    return px, py - _shift_px_at(ctx, px, py)
-
-def _occlusion_tol(ctx):
-    """How much nearer (souther, in source rows) an occluder must sit to count.
-    Sheet-relative, so the ghost/solid verdict agrees between proof and final."""
-    return max(2, round(OBLIQUE_OCCL_TOL_FRAC * ctx.out_h))
-
-def _occluded(ctx, px, py_disp, py_src):
-    """True when the warped terrain in front hides a point symbol: the winner at the
-    symbol's DISPLACED sheet position comes from a meaningfully souther (nearer)
-    source row than the symbol's own. Callers ghost the symbol, never drop it."""
-    if ctx is None:
-        return False
-    r = min(max(int(round(py_disp)) + ctx.pad_top, 0), ctx.winner.shape[0] - 1)
-    c = min(max(int(round(px)) + ctx.pad_x, 0), ctx.winner.shape[1] - 1)
-    w = int(ctx.winner[r, c])
-    return w >= 0 and w > py_src + ctx.pad_top + _occlusion_tol(ctx)
-
-def _place_pt(x, y, spec, out_w, out_h, ctx):
-    """One placement rule for every anchored symbol (terminus pins, markers, photos):
-    (px, py_displaced, occluded). ctx=None -> the classic planimetric position with
-    occluded=False, so the classic path is untouched."""
-    px, py = _crs_to_px(x, y, spec.crop, out_w, out_h)
-    if ctx is None:
-        return px, py, False
-    pyd = py - _shift_px_at(ctx, px, py)
-    return px, pyd, _occluded(ctx, px, pyd, py)
 
 def _journey_groups(spec):
     """Group spec.tracks indices into journeys. Segments sharing a (non-None) day are
@@ -779,29 +556,17 @@ def _chrono_group_order(spec, groups):
                                    _group_day(spec, groups[gi]) or "", gi))
     return [groups[gi] for gi in order]
 
-def _coverage(spec, out_w, out_h, width_px, groups=None, ctx=None, pts=None):
+def _coverage(spec, out_w, out_h, width_px, groups=None, pts=None):
     """Anti-aliased per-pixel visit count: how many distinct JOURNEYS cover each
     pixel. All segments of one journey draw onto one layer (self-overlap counts
-    once); summing layers makes overlap across journeys = frequency.
-
-    Under the plan-oblique warp (ctx) the ribbon is rasterized flat on the PADDED,
-    unsheared grid -- so a track just south of the crop honestly shears into view --
-    then warped through the SAME winner buffer as the terrain (see
-    _oblique_warp_coverage), so the ink drapes over ridges and down walls in exact
-    registration, and ink behind standing terrain survives as a faint ghost."""
+    once); summing layers makes overlap across journeys = frequency."""
     if groups is None:
         groups = [[i] for i in range(len(spec.tracks))]
-    if ctx is None:
-        w, h, dx, dy = out_w, out_h, 0.0, 0.0
-    else:
-        w = out_w + 2 * ctx.pad_x
-        h = out_h + ctx.pad_top + ctx.pad_bot
-        dx, dy = float(ctx.pad_x), float(ctx.pad_top)
     if pts is None:                     # a direct caller: project this call's own points
-        pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h, dx, dy)
-    cov = np.zeros((h, w), np.float32)
+        pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h)
+    cov = np.zeros((out_h, out_w), np.float32)
     for g in groups:
-        layer = Image.new("L", (w, h), 0)
+        layer = Image.new("L", (out_w, out_h), 0)
         d = ImageDraw.Draw(layer)
         drew = False
         for i in g:
@@ -815,52 +580,14 @@ def _coverage(spec, out_w, out_h, width_px, groups=None, ctx=None, pts=None):
             lay = np.asarray(layer, np.float32)
             lay /= 255.0
             cov += lay
-    if ctx is None:
-        return cov
-    return _oblique_warp_coverage(cov, ctx)
-
-def _oblique_warp_coverage(cov_pad, ctx):
-    """Warp a padded source-space coverage raster through the terrain warp and trim
-    to the sheet. Two passes:
-
-    - visible: a gather through the winner buffer -- the winner IS the warp, so the
-      ribbon lands in exact registration with the warped color raster (it drapes
-      over ridges and down wall faces), and ink that lost the painter's sweep to
-      nearer terrain simply doesn't gather;
-    - ghost: the hidden-line pass -- every source ink pixel whose displaced position
-      is owned by meaningfully nearer terrain re-enters at OBLIQUE_GHOST_ALPHA, so a
-      route behind a standing ridge reads as the honest whisper of a hidden line,
-      never a silent gap. Sparse (touches only inked pixels)."""
-    Hp, Wp = cov_pad.shape
-    win = ctx.winner[ctx.pad_top:ctx.pad_top + ctx.out_h,
-                     ctx.pad_x:ctx.pad_x + ctx.out_w]
-    cols = np.arange(ctx.pad_x, ctx.pad_x + ctx.out_w)[None, :]
-    vis = cov_pad[np.clip(win, 0, Hp - 1), cols]
-    vis = np.where(win >= 0, vis, 0.0).astype(np.float32)
-    ys, xs = np.nonzero(cov_pad > 0)
-    if ys.size:
-        z = ctx.elev[ys, xs]
-        shift = np.minimum(ctx.s * np.maximum(z - ctx.z_floor, 0.0) / ctx.gy,
-                           ctx.band_px)
-        d = np.rint(ys - shift).astype(np.int64)
-        hidden = ctx.winner[np.clip(d, 0, Hp - 1), xs] > ys + _occlusion_tol(ctx)
-        rr = d - ctx.pad_top
-        cc = xs - ctx.pad_x
-        keep = (hidden & (rr >= 0) & (rr < ctx.out_h)
-                & (cc >= 0) & (cc < ctx.out_w))
-        if keep.any():
-            ghost = np.zeros_like(vis)
-            np.maximum.at(ghost, (rr[keep], cc[keep]),
-                          OBLIQUE_GHOST_ALPHA * cov_pad[ys[keep], xs[keep]])
-            vis = np.maximum(vis, ghost)
-    return vis
+    return cov
 
 @dataclass
 class _InkLayer:
     """The rasters of ONE cased-and-inked strand, computed WITHOUT looking at the sheet.
 
     This is the route-ink cache's seam (docs/superpowers/plans/2026-07-27-route-ink-cache.md).
-    Everything here is a pure function of the route, the crop, the dpi and the oblique
+    Everything here is a pure function of the route, the crop, the dpi
     context -- never of the terrain pixels or the place names painted under it -- so one
     layer serves any base, and the 20 spec fields in `INK_KEY_MASK_ALWAYS` can be
     perturbed without rebuilding it.
@@ -950,11 +677,11 @@ def _ink_pack_bytes(packed):
     return int(sum(a.nbytes for a in packed[1:] if a is not None))
 
 
-def _ink_layer(spec, out_w, out_h, dpi, groups, ctx=None, track_colors=None, pts=None):
+def _ink_layer(spec, out_w, out_h, dpi, groups, track_colors=None, pts=None):
     """Build the `_InkLayer` for ONE set of journey `groups`. This is the single
     definition of the casing -> ink math: `_ink_layers` calls it once for the whole
     route (the summed still/film path) or once per journey in date order (the weave),
-    so the two paths can never drift as worn-width / track-coloring / oblique evolve.
+    so the two paths can never drift as worn-width / track-coloring evolve.
 
     `worn_possible = len(groups) >= 2`: a lone journey's coverage never exceeds 1, so
     the worn (desire-path widening) terms are exactly zero and both worn rasterizations
@@ -973,7 +700,7 @@ def _ink_layer(spec, out_w, out_h, dpi, groups, ctx=None, track_colors=None, pts
     worn_possible = len(groups) >= 2
 
     # per-journey coverage at both widths (overlap across journeys = frequency)
-    visits_base = gaussian_filter(_coverage(spec, out_w, out_h, ink_w, groups, ctx=ctx,
+    visits_base = gaussian_filter(_coverage(spec, out_w, out_h, ink_w, groups,
                                             pts=pts), feather)
 
     # 1) paper halo under the line (strength = the client's outline slider; 0 skips
@@ -981,10 +708,10 @@ def _ink_layer(spec, out_w, out_h, dpi, groups, ctx=None, track_colors=None, pts
     #    clip(cov)-1 at the halo width = presence of a 2nd+ journey -> the worn gate.
     cas = None
     if spec.track_halo > 0:
-        cas = np.clip(_coverage(spec, out_w, out_h, ink_w + 2 * pad, groups, ctx=ctx,
+        cas = np.clip(_coverage(spec, out_w, out_h, ink_w + 2 * pad, groups,
                                 pts=pts), 0, 1)
         if worn_possible:
-            cas_worn = _coverage(spec, out_w, out_h, worn_w + 2 * pad, groups, ctx=ctx,
+            cas_worn = _coverage(spec, out_w, out_h, worn_w + 2 * pad, groups,
                                  pts=pts)
             cas = np.maximum(cas, np.clip(cas_worn - 1, 0, 1))
             del cas_worn
@@ -994,23 +721,21 @@ def _ink_layer(spec, out_w, out_h, dpi, groups, ctx=None, track_colors=None, pts
     op = 1.0 - np.exp(-INK_FREQ_K * visits_base)
     del visits_base
     if worn_possible:
-        visits_worn = gaussian_filter(_coverage(spec, out_w, out_h, worn_w, groups,
-                                                ctx=ctx, pts=pts), feather)
+        visits_worn = gaussian_filter(_coverage(spec, out_w, out_h, worn_w, groups, pts=pts), feather)
         op_worn = 1.0 - np.exp(-WORN_FREQ_K * np.clip(visits_worn - 1.0, 0.0, None))
         op = np.maximum(op, op_worn)
         del visits_worn, op_worn
     gf = np.clip(grain((out_h, out_w), max(1.0, spec.grain_cell_in * dpi), INK_GRAIN, spec.seed), 0, 1)
     # Journey Light track coloring: a per-pixel colour field (elevation/grade) replaces
-    # the flat swatch, warped through the same winner buffer as the ink. None -> the
-    # classic single-swatch composite, byte-identical.
+    # the flat swatch. None -> the classic single-swatch composite.
     ink_field = None
     if track_colors is not None and spec.track_color_by != "none":
-        ink_field = _track_color_field(spec, track_colors, out_w, out_h, ink_w, ctx,
+        ink_field = _track_color_field(spec, track_colors, out_w, out_h, ink_w,
                                        pts=pts)
     return _InkLayer((out_h, out_w), cas, op, gf, ink_field)
 
 
-def _ink_layers(spec, out_w, out_h, dpi, groups, ctx=None, track_colors=None):
+def _ink_layers(spec, out_w, out_h, dpi, groups, track_colors=None):
     """Every strand this route inks, in painting order: one layer per journey oldest ->
     newest in weave mode, otherwise a single summed layer. One projection of the route
     is shared by all of them (the ink, the halo, both worn widths, every weave strand).
@@ -1022,18 +747,17 @@ def _ink_layers(spec, out_w, out_h, dpi, groups, ctx=None, track_colors=None):
 
     The list -- not the individual layer -- is the route-ink cache's unit, because it is
     the whole of what `_ink_tracks` needs and what the key describes."""
-    dx, dy = (0.0, 0.0) if ctx is None else (float(ctx.pad_x), float(ctx.pad_top))
-    pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h, dx, dy)
+    pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h)
     if spec.track_weave and len(groups) >= 2:
         strands = [[g] for g in _chrono_group_order(spec, groups)]
     else:
         strands = [groups]
     for s in strands:
-        yield _ink_layer(spec, out_w, out_h, dpi, s, ctx=ctx, track_colors=track_colors,
+        yield _ink_layer(spec, out_w, out_h, dpi, s, track_colors=track_colors,
                          pts=pts)
 
 
-def _cached_ink_layers(spec, out_w, out_h, dpi, groups, ctx, track_colors, ink_cache,
+def _cached_ink_layers(spec, out_w, out_h, dpi, groups, track_colors, ink_cache,
                        ink_key):
     """`_ink_layers` through the cache when one is supplied. `ink_cache=None` -- every
     caller except the two proof endpoints -- is the pre-cache path exactly, so
@@ -1045,7 +769,7 @@ def _cached_ink_layers(spec, out_w, out_h, dpi, groups, ctx, track_colors, ink_c
     used to. A hit scatters each packed layer back on demand, in the same one-at-a-time
     order."""
     if ink_cache is None or not ink_cache.enabled or ink_key is None:
-        yield from _ink_layers(spec, out_w, out_h, dpi, groups, ctx=ctx,
+        yield from _ink_layers(spec, out_w, out_h, dpi, groups,
                                track_colors=track_colors)
         return
     packed = ink_cache.get(ink_key)
@@ -1054,7 +778,7 @@ def _cached_ink_layers(spec, out_w, out_h, dpi, groups, ctx, track_colors, ink_c
             yield _ink_unpack(p)
         return
     packed = []
-    for layer in _ink_layers(spec, out_w, out_h, dpi, groups, ctx=ctx,
+    for layer in _ink_layers(spec, out_w, out_h, dpi, groups,
                              track_colors=track_colors):
         packed.append(_ink_pack(layer))
         yield layer
@@ -1108,7 +832,7 @@ def _composite_ink_layer(img, spec, layer):
     return img
 
 
-def _ink_tracks(rgb_u8, spec, out_w, out_h, dpi, groups=None, ctx=None, track_colors=None,
+def _ink_tracks(rgb_u8, spec, out_w, out_h, dpi, groups=None, track_colors=None,
                 ink_cache=None, ink_key=None):
     """Composite tracks as inked, cased lines that pick up the terrain texture and
     paper grain instead of floating on top. Visitation is expressed as WIDTH: any
@@ -1124,12 +848,7 @@ def _ink_tracks(rgb_u8, spec, out_w, out_h, dpi, groups=None, ctx=None, track_co
     older gold where they cross -- an honest over/under weave, newest on top. The weave
     lives entirely here so BOTH the still and every film frame inherit it and the film's
     last frame stays pixel-equal to the still. Otherwise (the default, or a single
-    journey) the whole route composites in ONE summed layer -- byte-identical to before.
-
-    ctx (plan-oblique): every coverage raster comes back already warped onto the
-    sheet (see _coverage), so the feather/casing blurs and the paper grain below
-    stay SHEET-space -- the halo keeps its isotropic softness and the grain never
-    shears, exactly as on a flat sheet."""
+    journey) the whole route composites in ONE summed layer -- byte-identical to before."""
     img = rgb_u8.astype(np.float32) / 255.0
     # A time-lapse prefix is a subset of the journeys that is NOT derivable from the
     # spec, so it cannot be in the key. Refusing to cache it keeps that true by
@@ -1138,46 +857,34 @@ def _ink_tracks(rgb_u8, spec, out_w, out_h, dpi, groups=None, ctx=None, track_co
     # miss, never a wrong hit.
     prefix = groups is not None
     groups = _journey_groups(spec) if groups is None else groups
-    for layer in _cached_ink_layers(spec, out_w, out_h, dpi, groups, ctx, track_colors,
+    for layer in _cached_ink_layers(spec, out_w, out_h, dpi, groups, track_colors,
                                     None if prefix else ink_cache, ink_key):
         img = _composite_ink_layer(img, spec, layer)
     return (np.clip(img, 0, 1) * 255).astype(np.uint8)
 
-def _draw_termini(img, spec, out_w, out_h, dpi, groups=None, ctx=None):
+def _draw_termini(img, spec, out_w, out_h, dpi, groups=None):
     """A small dark pin with a paper ring at each JOURNEY's first and last point --
     the start and end anchor the story (V1-10). Pause-split segments of one day form
     one journey (see _journey_groups), so mid-route stop/resume points get no pin.
     Sized off the track width (physical units) so proof and final agree.
 
     `groups` restricts the pins to a subset of journeys (a time-lapse prefix); None
-    means every journey -- the still-poster behavior. Under the plan-oblique warp
-    (ctx) a pin rides its ground up-sheet, and one hidden behind standing terrain
-    draws as a ghost -- hidden-line honesty, never a silent drop."""
+    means every journey -- the still-poster behavior."""
     d = ImageDraw.Draw(img, "RGBA")
     # pin size rides the marker scale (physical), not the line width: at the old
     # track-width-derived ~1.7 mm the "story anchors" were invisible at poster
     # viewing distance (red-team). 0.42 x a 0.24 in marker ~ a 2.6 mm pin.
     r = max(2.0, spec.marker_diameter_in * dpi * 0.21)
     ring_w = max(1, round(r * 0.45))
-    # an occluded pin paints OPAQUE on a ghost layer, then composites faint (PIL's
-    # direct RGBA draw doesn't blend a low-alpha fill -- see _ghost_layer_alpha).
-    ghost = None
-    dg = None
     for g in (_journey_groups(spec) if groups is None else groups):
         segs = [spec.tracks[i] for i in g if len(spec.tracks[i]) >= 2]
         if not segs:
             continue
         for x, y in (segs[0][0], segs[-1][-1]):     # journey start, journey end
-            px, py, hidden = _place_pt(x, y, spec, out_w, out_h, ctx)
+            px, py = _crs_to_px(x, y, spec.crop, out_w, out_h)
             if 0 <= px <= out_w and 0 <= py <= out_h:
-                if hidden and dg is None:
-                    ghost = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
-                    dg = ImageDraw.Draw(ghost, "RGBA")
-                (dg if hidden else d).ellipse(
-                    [px - r, py - r, px + r, py + r], fill=TERMINUS_INK + (255,),
-                    outline=TERMINUS_RING + (235,), width=ring_w)
-    if ghost is not None:
-        img = _ghost_layer_alpha(img.convert("RGBA"), ghost, OBLIQUE_SYMBOL_GHOST)
+                d.ellipse([px - r, py - r, px + r, py + r], fill=TERMINUS_INK + (255,),
+                          outline=TERMINUS_RING + (235,), width=ring_w)
     return img
 
 # ---- rich markers (v1.1): labels, vector icons, pinned photos ----
@@ -1313,76 +1020,50 @@ def _draw_glyph(d, name, cx, cy, r, color):
         d.polygon(pts, fill=a)
     # "dot"/unknown -> bare disc (already drawn by the caller)
 
-def _ghost_layer_alpha(base_img, ghost, factor):
-    """Composite a full-alpha `ghost` overlay onto base_img at `factor` opacity. PIL's
-    direct RGBA drawing writes raw alpha WITHOUT compositing, so a fainter symbol can't
-    be had by drawing at a low fill alpha -- it must be drawn opaque on its own layer
-    and blended here, the same route the drop shadow already takes."""
-    arr = np.asarray(ghost).copy()
-    arr[..., 3] = (arr[..., 3].astype(np.float32) * factor).astype(np.uint8)
-    return Image.alpha_composite(base_img, Image.fromarray(arr, "RGBA"))
-
-def _draw_markers(img, spec, elev_lum, out_w, out_h, dpi, ctx=None):
+def _draw_markers(img, spec, elev_lum, out_w, out_h, dpi):
     dia = max(5, round(spec.marker_diameter_in * dpi))
     r = dia / 2.0
     drop = max(1, round(dia * 0.07))
+    placed = _marker_spots(spec, out_w, out_h)
 
-    def in_frame(cx, cy):
-        return 0 <= cx <= out_w and 0 <= cy <= out_h
-
-    placed = [(cx, cy, hidden, i, hs) for i, hs in enumerate(spec.hotspots)
-              for (cx, cy, hidden) in [_place_pt(hs["x"], hs["y"], spec, out_w, out_h, ctx)]
-              if in_frame(cx, cy)]
-
-    # soft drop shadow on its own layer -> markers sit on the paper, not over it. A
-    # marker hidden behind standing terrain casts none: it is a ghost behind the
-    # ridge, not a solid object on the paper.
+    # soft drop shadow on its own layer -> markers sit on the paper, not over it
     shadow = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
     sd = ImageDraw.Draw(shadow)
-    for cx, cy, hidden, _, hs in placed:
-        if not hidden:
-            sd.ellipse([cx-r, cy-r+drop, cx+r, cy+r+drop], fill=(22, 19, 16, 105))
+    for cx, cy, _, _ in placed:
+        sd.ellipse([cx-r, cy-r+drop, cx+r, cy+r+drop], fill=(22, 19, 16, 105))
     shadow = shadow.filter(ImageFilter.GaussianBlur(max(1.0, dia * 0.11)))
     img = Image.alpha_composite(img.convert("RGBA"), shadow)
 
     d = ImageDraw.Draw(img, "RGBA")
-    # occluded markers paint OPAQUE on their own layer, then composite faint (a real
-    # blend) -- so a marker behind a ridge reads as a ghost, never a solid object.
-    ghost = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0)) if any(p[2] for p in placed) else None
-    dg = ImageDraw.Draw(ghost, "RGBA") if ghost is not None else None
     label_font = _font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
     # the gallery band: a photo's spot is a numbered mark, its caption hangs in the band.
     # Keyed by the hotspot's index, never by the object: one dict can sit twice in a list.
     numbers = ({i: k + 1 for k, i in enumerate(_photo_indices(spec))}
                if _band_active(spec) else {})
-    for cx, cy, hidden, i, hs in placed:
-        dd = dg if hidden else d
-        # contrast ring: light on dark terrain, dark on light (the DISPLAYED spot --
-        # elev_lum is computed from the warped sheet, so this keys on what's drawn)
+    for cx, cy, i, hs in placed:
+        # contrast ring: light on dark terrain, dark on light
         yy = int(np.clip(cy, 0, out_h-1)); xx = int(np.clip(cx, 0, out_w-1))
         on_dark = elev_lum[yy, xx] < 0.5
         ring = (243, 237, 223, 235) if on_dark else (43, 42, 40, 230)
         # ring width = the client's marker-outline slider (fraction of diameter; 0 = none)
         ring_w = round(dia * spec.marker_ring)
-        dd.ellipse([cx-r, cy-r, cx+r, cy+r], fill=MARKER_FILL + (255,),
+        d.ellipse([cx-r, cy-r, cx+r, cy+r], fill=MARKER_FILL + (255,),
                    outline=ring if ring_w > 0 else None,
                    width=max(1, ring_w))
         number = numbers.get(i)
         if number is not None:
-            _draw_number(dd, str(number), cx, cy, dia * 0.62, ICON_INK + (255,))
+            _draw_number(d, str(number), cx, cy, dia * 0.62, ICON_INK + (255,))
             continue
         icon = (hs.get("icon") or "").strip()
         if icon:
-            _draw_glyph(dd, icon, cx, cy, r * 0.62, ICON_INK)
+            _draw_glyph(d, icon, cx, cy, r * 0.62, ICON_INK)
         label = (hs.get("label") or "").strip()
         if label:
             # a marker label never crosses a seam: it stays in its anchor's panel. On
             # a set a seam can be anywhere on the map, so a label with no room on the
             # right goes left of its marker; a single sheet keeps the one placement
             x, kw = _marker_label_slot(spec, cx, r, dia, dpi, out_w)
-            _draw_label(dd, label, x, cy, label_font, out_w, out_h, **kw)
-    if ghost is not None:
-        img = _ghost_layer_alpha(img, ghost, OBLIQUE_SYMBOL_GHOST)
+            _draw_label(d, label, x, cy, label_font, out_w, out_h, **kw)
     return img
 
 def _marker_label_slot(spec, cx, r, dia, dpi, out_w):
@@ -1617,13 +1298,11 @@ def _paste_framed(img, photo, fx, fy, ms, mt, mb, edge_w, shadow_r):
         d.rectangle([fx, fy, fx + fw, fy + fh], outline=PHOTO_EDGE + (255,), width=edge_w)
     return d
 
-def _draw_photos(img, spec, out_w, out_h, dpi, ctx=None, trim=None, sheet=None):
+def _draw_photos(img, spec, out_w, out_h, dpi, trim=None, sheet=None):
     """Pin user photos to their markers in the client's chosen frame style (classic
     mat / thin keyline / borderless / polaroid), each with a drop shadow and a short
     stem back to the anchor point. Tolerant of a missing/unreadable file (skip it)
-    so one bad photo can't fail the render. Under the plan-oblique warp the anchor
-    displaces with its ground; the frame itself stays sheet furniture (upright,
-    clamped in-sheet, never ghosted) -- the stem stretches to the moved anchor.
+    so one bad photo can't fail the render.
 
     Order photos (B1): a hotspot with a `box` draws its box centred at the spot plus
     the offset (inches, y down), clamped inside the trim and the panel that holds it,
@@ -1657,7 +1336,7 @@ def _draw_photos(img, spec, out_w, out_h, dpi, ctx=None, trim=None, sheet=None):
             photo = _crop_square(photo, box, focus)
         pw, ph = photo.size
         fx, fy, fw, fh, ax, ay = _photo_frame_at(hs, spec, out_w, out_h, dpi, box,
-                                                 (ms, mt, mb), (pw, ph), ctx, trim)
+                                                 (ms, mt, mb), (pw, ph), trim)
         if offset is None:
             # stem from anchor to the frame's near corner
             d.line([(ax, ay), (fx + max(ms, 1), fy + fh - max(mb, 1))],
@@ -1669,7 +1348,7 @@ def _draw_photos(img, spec, out_w, out_h, dpi, ctx=None, trim=None, sheet=None):
         d = _paste_framed(img, photo, fx, fy, ms, mt, mb, edge_w, shadow_r)
     return img
 
-def _photo_frame_at(hs, spec, out_w, out_h, dpi, box, mats, size, ctx=None, trim=None):
+def _photo_frame_at(hs, spec, out_w, out_h, dpi, box, mats, size, trim=None):
     """(fx, fy, fw, fh, ax, ay): the frame's top-left corner and outer size, and the
     spot's pixel, of a photo `size` (w, h) px with mats (side, top, bottom) px. The ONE
     placement _draw_photos paints and the label keep-out reads (_photo_frame_rects), so
@@ -1678,7 +1357,7 @@ def _photo_frame_at(hs, spec, out_w, out_h, dpi, box, mats, size, ctx=None, trim
     pw, ph = size
     fw, fh = pw + 2 * ms, ph + mt + mb             # frame outer size
     tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
-    ax, ay, _ = _place_pt(hs["x"], hs["y"], spec, out_w, out_h, ctx)
+    ax, ay = _crs_to_px(hs["x"], hs["y"], spec.crop, out_w, out_h)
     offset = _photo_box_offset(hs)
     if offset is None:
         # place the framed photo up-and-right of the anchor, clamped to the frame.
@@ -1696,7 +1375,7 @@ def _photo_frame_at(hs, spec, out_w, out_h, dpi, box, mats, size, ctx=None, trim
         fy = int(round(np.clip(tcy - ph / 2 - mt, ty0, max(ty0, ty1 - fh - 1))))
     return fx, fy, fw, fh, ax, ay
 
-def _photo_frame_rects(spec, out_w, out_h, dpi, ctx=None, trim=None):
+def _photo_frame_rects(spec, out_w, out_h, dpi, trim=None):
     """[(x0, y0, x1, y1)] (right and bottom exclusive) of each open-ground photo frame
     whose size is known from the spec alone: a photo cut to its box square (a hotspot
     with a box or a crop, as every order photo is). Empty under the band, whose strip is
@@ -1714,7 +1393,7 @@ def _photo_frame_rects(spec, out_w, out_h, dpi, ctx=None, trim=None):
         if _photo_box_offset(hs) is None and _photo_crop_focus(hs) is None:
             continue
         fx, fy, fw, fh, _, _ = _photo_frame_at(hs, spec, out_w, out_h, dpi, box,
-                                               (ms, mt, mb), (box, box), ctx, trim)
+                                               (ms, mt, mb), (box, box), trim)
         rects.append((fx, fy, fx + fw + 1, fy + fh + 1))
     return rects
 
@@ -1822,14 +1501,6 @@ def _stats_line(spec, dpi):
     if ratio > 0:
         mag = 10 ** max(0, int(math.floor(math.log10(ratio))) - 1)
         parts.append(f"~1:{round(ratio / mag) * mag:,.0f}")
-    # High relief: under the plan-oblique shear, north-south distances distort with
-    # elevation -- the sheet says so, right beside the scale it qualifies (honest
-    # labeling; the E-W scale bar stays true). A pure function of the spec like every
-    # caption part -- it prints even when a dead-flat crop degenerates the shear to
-    # zero, because the caption may not depend on plate contents (invariant 3 /
-    # reprint). At oblique 0 the caption is byte-identical (the edition-1 posture).
-    if getattr(spec, "oblique", 0) > 0:
-        parts.append("PLAN OBLIQUE")
     days = {d for d in (spec.track_days or []) if d}
     if days:
         parts.append(f"{len(days)} DAY" + ("S" if len(days) != 1 else ""))
@@ -2057,15 +1728,11 @@ def _contour_distance(elev, interval):
         d_px = np.where(g > 1e-6, f / g, np.inf)
     return d_px, np.round(t).astype(np.int64)
 
-def _draw_contours(rgb_u8, elev_core, dpi, ground_m_per_in, range_m=None):
+def _draw_contours(rgb_u8, elev_core, dpi, ground_m_per_in):
     """Composite elevation contours over the relief (under water/tracks): minor
-    lines at the scale-aware interval, index lines every 5th level slightly firmer.
-    range_m pins the interval choice to a given relief range: the plan-oblique path
-    marches the PADDED window (so lines drape through the warp) but the interval must
-    still come from the trimmed core, or the southern band could flip the sheet onto
-    a different conventional interval than the same crop drawn flat."""
+    lines at the scale-aware interval, index lines every 5th level slightly firmer."""
     elev = _fill_nan(np.array(elev_core, dtype="float32", copy=True))
-    rng = float(elev.max() - elev.min()) if range_m is None else float(range_m)
+    rng = float(elev.max() - elev.min())
     if rng < 1.0:                              # a dead-flat crop has no contours
         return rgb_u8
     iv = _contour_interval(rng, ground_m_per_in)
@@ -2202,17 +1869,14 @@ def _load_playa(region_dir):
     mountain plate, and every plate baked before the sidecar existed)."""
     return _load_region_json(region_dir, "playa.json")
 
-def _label_candidates(labels, hydro, spec, out_w, out_h, ctx=None):
+def _label_candidates(labels, hydro, spec, out_w, out_h):
     """Build the ranked label candidates in output pixels, from the terrain names
     (labels.json) and the water names already in hydro.json. Each candidate is
     (rank, kind, text, anchor_px). A feature is a candidate only if it actually falls
     in the crop; a multi-point feature (range/valley/river) anchors at the centroid of
-    the part inside the frame, so a range crossing the sheet is named where it lies.
-    Under the plan-oblique warp (ctx) every vertex displaces with its ground BEFORE
-    membership/centroids/spines are computed, so names drape onto the standing
-    terrain and the collision/keep-out passes see the drawn positions."""
+    the part inside the frame, so a range crossing the sheet is named where it lies."""
     def to_px(x, y):
-        return _crs_to_px_oblique(x, y, spec, out_w, out_h, ctx)
+        return _crs_to_px(x, y, spec.crop, out_w, out_h)
     def inside(px, py):
         return 0 <= px <= out_w and 0 <= py <= out_h
     cands = []
@@ -2522,13 +2186,13 @@ def _place_point_label(ax, ay, tw, th, halo, dpi, in_frame, overlaps, route_mask
             return x0, y0, hl, leader_box
     return None
 
-def _marker_spots(spec, out_w, out_h, dpi, ctx=None):
+def _marker_spots(spec, out_w, out_h):
     """Each marker on the sheet as (cx, cy, i, hotspot)."""
     return [(cx, cy, i, hs) for i, hs in enumerate(spec.hotspots)
-            for (cx, cy, _) in [_place_pt(hs["x"], hs["y"], spec, out_w, out_h, ctx)]
+            for (cx, cy) in [_crs_to_px(hs["x"], hs["y"], spec.crop, out_w, out_h)]
             if 0 <= cx <= out_w and 0 <= cy <= out_h]
 
-def _marker_rects(spec, d, out_w, out_h, dpi, ctx=None):
+def _marker_rects(spec, d, out_w, out_h, dpi):
     """The rects a marker occupies: its disc and its label plate, as _draw_markers
     paints them. A band's numbered photo mark has no plate: its caption hangs in the band."""
     dia = max(5, round(spec.marker_diameter_in * dpi))
@@ -2536,7 +2200,7 @@ def _marker_rects(spec, d, out_w, out_h, dpi, ctx=None):
     font = _font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
     numbered = set(_photo_indices(spec)) if _band_active(spec) else set()
     rects = []
-    for cx, cy, i, hs in _marker_spots(spec, out_w, out_h, dpi, ctx):
+    for cx, cy, i, hs in _marker_spots(spec, out_w, out_h):
         rects.append((cx - r, cy - r, cx + r, cy + r))
         label = (hs.get("label") or "").strip()
         if label and i not in numbered:
@@ -2545,13 +2209,13 @@ def _marker_rects(spec, d, out_w, out_h, dpi, ctx=None):
             rects.append((x, y, x + tw + 2*pad, y + th + 2*pad))
     return rects
 
-def _names_a_marker_prints(cands, spec, out_w, out_h, dpi, ctx=None):
+def _names_a_marker_prints(cands, spec, out_w, out_h, dpi):
     """The candidates less the ones a marker already names: the same name within
     MARKER_NAME_SAME_IN of its marker is the same place, and printing it twice leaves a
     stub beside the pin. Farther off it is a namesake, and stays."""
     near = round(MARKER_NAME_SAME_IN * dpi)
     spots = [(cx, cy, (hs.get("label") or "").strip().casefold())
-             for cx, cy, _, hs in _marker_spots(spec, out_w, out_h, dpi, ctx)]
+             for cx, cy, _, hs in _marker_spots(spec, out_w, out_h)]
     def repeated(cand):
         _, _, name, (ax, ay), *_ = cand
         return any(label == name.casefold() and (ax - cx)**2 + (ay - cy)**2 <= near**2
@@ -2594,13 +2258,11 @@ def _label_keepout(spec, d, out_w, out_h, dpi, trim=None):
     return keepout
 
 
-def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, ctx=None, trim=None):
+def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
     """Place named geography with priority + greedy collision avoidance: strongest
     names first (range > summit > lake > pass > valley > river), each kept only if its
     haloed text box clears every already-placed box and the bottom-left cartouche/
     compass keep-out. A density cap keeps a name-dense region from over-inking.
-    Placement runs on plan-oblique-displaced anchors (ctx), so the top_clear_frac
-    band and every collision verdict hold on the sheet as actually drawn.
 
     In smart mode (spec.label_place == "smart") each point label tries a ranked ring of
     offset slots instead of a single centered box, treats the drawn route as an obstacle,
@@ -2609,8 +2271,8 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, ctx=None, trim=Non
     slot is refused when its leader would enter a band.
     "anchor" (the default) is the original single-centered-position, drop-on-overlap
     placement, byte-identical to before."""
-    cands = _label_candidates(labels, hydro, spec, out_w, out_h, ctx=ctx)
-    cands = _names_a_marker_prints(cands, spec, out_w, out_h, dpi, ctx=ctx)
+    cands = _label_candidates(labels, hydro, spec, out_w, out_h)
+    cands = _names_a_marker_prints(cands, spec, out_w, out_h, dpi)
     if not cands:
         return img
     d = ImageDraw.Draw(img, "RGBA")
@@ -2624,11 +2286,11 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, ctx=None, trim=Non
     # the open-ground photo frames: a name under a box is a name nobody reads. Here and
     # not in _label_keepout, which occupancy() reads: the layout must not avoid its own
     # previous boxes.
-    frames = _photo_frame_rects(spec, out_w, out_h, dpi, ctx=ctx, trim=trim)
+    frames = _photo_frame_rects(spec, out_w, out_h, dpi, trim=trim)
     keepout += frames
     # a marker draws over the names, so a name under its plate is half a name. Here and
     # not in _label_keepout, for the same reason as the frames: occupancy() reads that.
-    keepout += _marker_rects(spec, d, out_w, out_h, dpi, ctx=ctx)
+    keepout += _marker_rects(spec, d, out_w, out_h, dpi)
     placed, occupied = [], list(keepout)
 
     def overlaps(box):
@@ -2647,15 +2309,14 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, ctx=None, trim=Non
     def in_frame(box):
         return not (box[0] < edge or box[1] < edge or box[2] > out_w - edge or box[3] > out_h - edge)
 
-    # smart mode: the drawn route as a placement obstacle. One warp-registered coverage
-    # mask (same ctx the ink drapes through) at the ribbon+halo width, so a name is kept
-    # off the journey it describes. Boolean so _place_point_label averages presence.
+    # smart mode: the drawn route as a placement obstacle. One coverage mask at
+    # the ribbon+halo width, so a name is kept off the journey it describes. Boolean so _place_point_label averages presence.
     route_mask = None
     if spec.label_place == "smart" and spec.tracks:
         ink_w = max(1, round(_pt_to_px(spec.track_width_pt, dpi)))
         cas_pad = max(1, round(_pt_to_px(CASING_PAD_PT, dpi)))
         route_mask = (_coverage(spec, out_w, out_h, ink_w + 2 * cas_pad,
-                                _journey_groups(spec), ctx=ctx) > GEO_ROUTE_PRESENT)
+                                _journey_groups(spec)) > GEO_ROUTE_PRESENT)
 
     # smart mode: a leader and its anchor dot stay out of each seam band of a set, as the
     # name does, and out of each open-ground photo frame. A leader into a gap strip points
@@ -2809,7 +2470,7 @@ def _speck_dots(px_x, px_y, spec, out_w, out_h, dpi):
     return (keep[iy, ix] < PLAYA_SPECK_COVER) & (dx * dx + dy * dy <= r * r)
 
 
-def _draw_playa(img, playa, spec, out_w, out_h, dpi, ctx=None):
+def _draw_playa(img, playa, spec, out_w, out_h, dpi):
     """Stipple the plate's dry lakes: a pale salt ground, a fine seeded speckle, and a
     broken edge. Never a fill and never blue -- a playa is ground, not water.
 
@@ -2821,7 +2482,7 @@ def _draw_playa(img, playa, spec, out_w, out_h, dpi, ctx=None):
     for the reason `_draw_lake_vignette` records."""
     rings = []
     for pan in (playa or {}).get("playas", []):
-        pts = [_crs_to_px_oblique(x, y, spec, out_w, out_h, ctx)
+        pts = [_crs_to_px(x, y, spec.crop, out_w, out_h)
                for x, y, *_ in (pan.get("coords") or [])]
         if len(pts) >= 3:
             rings.append(pts)
@@ -2858,7 +2519,7 @@ def _draw_playa(img, playa, spec, out_w, out_h, dpi, ctx=None):
     return img
 
 
-def _draw_lake_vignette(img, hydro, spec, out_w, out_h, ctx, depth):
+def _draw_lake_vignette(img, hydro, spec, out_w, out_h, depth):
     """Composite the depth-graded lake body. `depth` (spec.water_depth) scales the
     grade AWAY FROM the flat fill, so the knob interpolates WATER_FILL -> the graded
     colour: at 0 the pixels are the flat fill exactly, which is what makes the knob a
@@ -2875,7 +2536,7 @@ def _draw_lake_vignette(img, hydro, spec, out_w, out_h, ctx, depth):
     compositing, applied to a layer that is mostly empty. Measured after: 506 MB and
     7.5 s on that sheet, and what remains is the sheet buffers any compositor pays
     (the uint8 RGBA copy and the depth field), not the blend."""
-    mask, t = _lake_depth_field(hydro, spec, out_w, out_h, ctx)
+    mask, t = _lake_depth_field(hydro, spec, out_w, out_h)
     n = int(mask.sum())
     if not n:
         return img
@@ -2902,31 +2563,29 @@ def _draw_lake_vignette(img, hydro, spec, out_w, out_h, ctx, depth):
     return Image.fromarray(arr, "RGBA")
 
 
-def _lake_polygons_px(hydro, spec, out_w, out_h, ctx):
-    """Every lake ring as an output-pixel point list, warp-registered. One place, so
+def _lake_polygons_px(hydro, spec, out_w, out_h):
+    """Every lake ring as an output-pixel point list. One place, so
     the fill, the depth field and the shoreline can never disagree about where a lake
     is (they are drawn from this list in that order)."""
     out = []
     for lake in hydro.get("lakes", []):
         # tolerate missing key + 3-tuple (z) coords, matching what the baker emits
-        pts = [_crs_to_px_oblique(x, y, spec, out_w, out_h, ctx)
+        pts = [_crs_to_px(x, y, spec.crop, out_w, out_h)
                for x, y, *_ in (lake.get("coords") or [])]
         if len(pts) >= 3:
             out.append(pts)
     return out
 
 
-def _lake_depth_field(hydro, spec, out_w, out_h, ctx):
+def _lake_depth_field(hydro, spec, out_w, out_h):
     """`(mask, t)` for the sheet's lakes: `mask` is True on water, `t` is 0 at the
     shoreline rising to 1 at VIGNETTE_REACH_M inside it -- the synthesized depth the
     vignette grades along.
 
     The distance transform runs on a grid decimated to VIGNETTE_GRID_M of GROUND, then
     resamples up: bounded memory, and dpi-stable because both a proof and a final
-    measure on the same ground grid (see VIGNETTE_GRID_M). Under the plan-oblique warp
-    the mask is the warped one, so the shelf rides the standing terrain with its
-    lake."""
-    polys = _lake_polygons_px(hydro or {}, spec, out_w, out_h, ctx)
+    measure on the same ground grid (see VIGNETTE_GRID_M)."""
+    polys = _lake_polygons_px(hydro or {}, spec, out_w, out_h)
     if not polys:
         z = np.zeros((out_h, out_w), dtype="float32")
         return z.astype(bool), z
@@ -2960,20 +2619,18 @@ def _lake_depth_field(hydro, spec, out_w, out_h, ctx):
     return mask, t
 
 
-def _draw_hydro(img, hydro, spec, out_w, out_h, dpi, ctx=None):
+def _draw_hydro(img, hydro, spec, out_w, out_h, dpi):
     """Composite baked water over the relief: lakes filled (flat, or depth-graded when
     spec.water_depth > 0), rivers as order-weighted lines. All widths in physical
-    units. Under the plan-oblique warp every vertex displaces with its ground, so
-    rivers drape down their valleys and a lake's shoreline rides its (flat) surface as
-    one piece."""
+    units."""
     if not hydro:
         return img
     depth = float(np.clip(getattr(spec, "water_depth", 0.0), 0.0, 1.0))
     if depth > 0:
-        img = _draw_lake_vignette(img, hydro, spec, out_w, out_h, ctx, depth)
+        img = _draw_lake_vignette(img, hydro, spec, out_w, out_h, depth)
     d = ImageDraw.Draw(img, "RGBA")
     sw = max(1, round(_pt_to_px(SHORELINE_PT, dpi)))
-    for pts in _lake_polygons_px(hydro, spec, out_w, out_h, ctx):
+    for pts in _lake_polygons_px(hydro, spec, out_w, out_h):
         if depth > 0:
             # the graded body is already composited; only the shoreline is left to ink
             d.polygon(pts, fill=None, outline=WATER_SHORELINE + (255,), width=sw)
@@ -2983,7 +2640,7 @@ def _draw_hydro(img, hydro, spec, out_w, out_h, dpi, ctx=None):
             # (red-team beauty finding). The shoreline stays crisp at full ink.
             d.polygon(pts, fill=WATER_FILL + (235,), outline=WATER_SHORELINE + (255,), width=sw)
     for r in hydro.get("rivers", []):
-        pts = [_crs_to_px_oblique(x, y, spec, out_w, out_h, ctx)
+        pts = [_crs_to_px(x, y, spec.crop, out_w, out_h)
                for x, y, *_ in (r.get("coords") or [])]
         if len(pts) >= 2:
             _draw_river(d, pts, r.get("order", 3), dpi)
@@ -3059,112 +2716,10 @@ def _luminance(rgb):
     return (0.2126*rgb[...,0] + 0.7152*rgb[...,1] + 0.0722*rgb[...,2]) / 255.0
 
 
-# ---- the viewshed wash: what the marks can see (docs/superpowers/specs/2026-11-01-
-# viewshed-wash-design.md). A pass never reads the plate, so `render` does, here, and the
-# result reaches the pass as `frame.extras["seen"]`. ----------------------------------
-SEEN_FEATHER_M = 100.0          # the seen edge, 10% to 90%, in ground metres (decision 7)
-SEEN_FEATHER_CELLS = 3.0        # and never under this many grid cells, or a coarse grid's
-                                # cell edges show as stair steps: seen at two cells on Elko
-                                # (a cell is about 200 m) at 15 m a pixel, gone at three
-_SEEN_SIGMA_PER_WIDTH = 2.563   # a Gaussian's 10% to 90% width, in sigmas
-_SEEN_SNAP = 1e-3               # past this close to 0 or 1, a cell is simply 0 or 1, so a
-                                # blur's far tail cannot touch a byte of ground it left
-SEEN_MASKS_MAX = 3              # 16 MB a mask at the grid's budget of 4 M cells
-_SEEN_MASKS = collections.OrderedDict()     # key -> (the mask, or None if it shows nothing,)
-_SEEN_MASKS_LOCK = threading.Lock()
-
-
-class SeenField(NamedTuple):
-    """The seen ground, for one window. `mask` is float32 on the plate's coarse grid: 1 is
-    seen, 0 is not, feathered between. It is shared and frozen. `transform` maps the
-    grid's cell corners to plate CRS metres. `bounds` is the padded window of this render,
-    (left, bottom, right, top), the one thing here that changes with the dpi."""
-    mask: np.ndarray
-    transform: Affine
-    bounds: tuple
-
-
-def _sweep_inputs(hotspots):
-    """The places the wash looks from: sorted and unique, so an equal set of marks in any
-    order is one sweep and one cache key. Two marks on one spot see the same ground, and
-    a sweep's result is a plain union, so neither is lost. Coordinates and nothing else:
-    a mark's label, icon or photo cannot change what it sees (decision 9)."""
-    return sorted(set(marks.observers(hotspots)))
-
-
-def _seen_feather_m(res_m):
-    """The feather's width in ground metres on a grid of `res_m`: pure, so it is one
-    width at every dpi."""
-    return max(SEEN_FEATHER_M, SEEN_FEATHER_CELLS * res_m)
-
-
-def _seen_grid(ds):
-    """(height, width, transform) of the wash's grid on the open plate `ds`: its budget of
-    cells, whole cells across the raster's own bounds, from the raster's own cell size."""
-    b = ds.bounds
-    width_m, height_m = b.right - b.left, b.top - b.bottom
-    res = viewshed.grid_res_m(width_m, height_m, max(abs(ds.res[0]), abs(ds.res[1])))
-    w, h = max(1, round(width_m / res)), max(1, round(height_m / res))
-    return h, w, Affine(width_m / w, 0.0, b.left, 0.0, -height_m / h, b.top)
-
-
-def _sweep_plate(ds, h, w, t, inputs):
-    """The feathered mask for `inputs` on the grid (h, w, t), or None if it shows nothing:
-    no mark landed on the plate, or the plate has no ground. All False is not "nothing is
-    seen", and must never reach the pass, which would quiet the whole sheet. `seen_mask`
-    alone decides what is on the plate, so there is one rule for it."""
-    dem = ds.read(1, out_shape=(h, w), resampling=Resampling.average,
-                  masked=True).astype("float32").filled(np.nan)
-    res_m = (t.a - t.e) / 2.0
-    cells = [((x - t.c) / t.a - 0.5, (y - t.f) / t.e - 0.5) for x, y in inputs]
-    seen = viewshed.seen_mask(dem, res_m, cells)
-    del dem
-    if not seen.any():
-        return None
-    sigma = _seen_feather_m(res_m) / res_m / _SEEN_SIGMA_PER_WIDTH
-    mask = gaussian_filter(seen.astype("float32"), sigma, mode="nearest")
-    mask[mask < _SEEN_SNAP] = 0.0
-    mask[mask > 1.0 - _SEEN_SNAP] = 1.0
-    mask.flags.writeable = False
-    return mask
-
-
-def _seen_field(spec, region_dir, cfg, window_bounds):
-    """The `SeenField` for this spec, or None when the sheet paints as if the knob were 0:
-    the knob is 0, there are no marks, or `_sweep_plate` found nothing to show. None of
-    the off cases opens the plate. A small store holds the masks, keyed on the plate, the
-    grid and the places looked from, and not on the window or the strength: a proof and
-    its final share one mask object, and a new strength does no sweep."""
-    if spec.viewshed <= 0:
-        return None
-    inputs = _sweep_inputs(spec.hotspots)
-    if not inputs:
-        return None
-    with rasterio.open(os.path.join(region_dir, cfg["dem_path"])) as ds:
-        h, w, t = _seen_grid(ds)
-        key = (os.path.abspath(region_dir), _plate_fingerprint(region_dir, cfg), h, w,
-               tuple(t)[:6], tuple(inputs))
-        with _SEEN_MASKS_LOCK:
-            entry = _SEEN_MASKS.get(key)
-            if entry is not None:
-                _SEEN_MASKS.move_to_end(key)
-        if entry is None:
-            # Outside the lock: two threads may sweep once each, and agree.
-            entry = (_sweep_plate(ds, h, w, t, inputs),)
-            with _SEEN_MASKS_LOCK:
-                _SEEN_MASKS[key] = entry
-                _SEEN_MASKS.move_to_end(key)
-                while len(_SEEN_MASKS) > SEEN_MASKS_MAX:
-                    _SEEN_MASKS.popitem(last=False)
-    if entry[0] is None:
-        return None
-    return SeenField(entry[0], t, tuple(window_bounds))
-
-
 def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
                    hydro=None):
-    """Everything UNDER the place names: the off-DEM guard, relief, contours, the
-    plan-oblique warp, and the water.
+    """Everything UNDER the place names: the off-DEM guard, relief, contours
+    and the water.
 
     Split out of `_paint_base` so the base cache can store the sheet *before* labels
     are drawn. Labels are only 2-3% of the base, but they read the sheet furniture
@@ -3172,11 +2727,8 @@ def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
     made every furniture and track knob a cache miss. Nothing in here reads any of
     that, which is what lets `BASE_KEY_MASK_ALWAYS` cover those fields.
 
-    Returns `(himg_rgba, ctx, hydro)`. `himg_rgba` is what `_draw_hydro` painted; `ctx`
-    is None on the classic top-down path (spec.oblique == 0 or a dead-flat crop), and
-    every downstream painter treats None as the identity transform, so the classic
-    sheet is byte-identical to the pre-feature engine. `hydro` is handed back resolved
-    so the cold path reads the plate exactly once, as it did before the split."""
+    Returns `(himg_rgba, hydro)`. `hydro` is handed back resolved so the cold path reads
+    the plate exactly once."""
     out_w, out_h = spec.pixel_size(dpi)
     # Off-DEM guard: refuse a plausible-but-wrong poster before any painting invents
     # terrain under the tracks (red-team V1-1). DPI-independent probe, so proof and
@@ -3187,27 +2739,7 @@ def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
             f"The selected frame extends past the available elevation data "
             f"({nan_frac * 100:.0f}% of it has no DEM coverage). "
             f"Pan or shrink the crop to keep it inside the region.")
-    # High relief: the shear is real only when the crop has relief to raise. When it
-    # is, the band it pulls in from just south of the frame must be real data too
-    # (invariant 5) -- refuse with the real reason. A flat crop degenerates to None
-    # here and needs no southern band, so the knob-up-on-flat-ground case renders.
-    # The refusal names a smaller frame as well as a move north: a frame that fills
-    # the plate has nowhere to move, and the band shrinks with the frame's height.
-    shear = _oblique_shear(region_dir, cfg, spec)
-    band_m = oblique_band_m(spec) if shear is not None else 0.0
-    if band_m > 0:
-        nan_frac = _offdem_fraction(region_dir, cfg, spec.crop, south_extend_m=band_m)
-        if nan_frac > MAX_OFFDEM_NAN_FRAC:
-            raise OffDemError(
-                f"High relief pulls terrain from just south of the frame into view, "
-                f"and that band has no elevation data here ({nan_frac * 100:.0f}% of "
-                f"the sheet's ground is uncovered). Lower the High relief slider, "
-                f"move the frame north, or make the frame smaller.")
-
-    gy = (spec.crop[3] - spec.crop[1]) / out_h        # ground metres per px, vertical
-    extra_south = _m.ceil(band_m / gy) if shear is not None else 0
-    elev, pad_x, pad_top, pad_bot, gpp = _read_window(
-        region_dir, cfg, spec.crop, out_w, out_h, extra_south_px=extra_south)
+    elev, pad_x, pad_y, gpp = _read_window(region_dir, cfg, spec.crop, out_w, out_h)
     # optional biome tint (Dom, v1.2): hue from the region's baked NLCD land cover,
     # lightness from elevation + shade; None (asset absent or toggle off) falls back
     # to the pure elevation tint.
@@ -3216,16 +2748,11 @@ def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
     # Read here, they stayed alive in this frame until the whole terrain was painted.
     # (partial binds the window's shape now, and holds no reference to `elev`.)
     biome = (functools.partial(_biome_layers, region_dir, cfg, spec.crop,
-                               (pad_x, pad_top, pad_bot), elev.shape, dpi)
+                               (pad_x, pad_y), elev.shape, dpi)
              if spec.biome else None)
     # Journey Light (v1.9): in journey mode the resolved sun drives the cast shadows +
-    # golden grade INSIDE shaded_relief (i.e. flat, BEFORE the oblique warp below), so the
-    # golden terrain simply drapes into the oblique view. archival -> None/0 -> the call is
-    # byte-identical to pre-feature.
+    # golden grade INSIDE shaded_relief. archival -> None/0.
     journey = spec.light_mode == "journey"
-    # The wash reads the plate here, not in the pass. Nothing is read at knob 0.
-    seen = _seen_field(spec, region_dir, cfg,
-                       _padded_bounds(spec.crop, out_w, out_h, pad_x, pad_top, pad_bot))
     rgb = shaded_relief(
         elev, res_m=gpp,
         elev_min=cfg["elevation_min"], elev_max=cfg["elevation_max"],
@@ -3241,38 +2768,19 @@ def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
         sun_azimuth=spec.sun_azimuth_deg if journey else None,
         sun_altitude=spec.sun_altitude_deg if journey else None,
         golden=spec.golden_strength if journey else 0.0,
-        extras=(_relief_extras(spec) if seen is None
-                else {**_relief_extras(spec), "seen": seen}))
+        extras=_relief_extras(spec))
 
     # ground metres one printed inch spans -- the DPI-independent zoom the contour
     # interval tracks (proof and final share it, so they draw the same lines).
     gmpi = (spec.crop[2] - spec.crop[0]) / spec.print_w_in
-    ctx = None
-    if shear is not None:
-        s, z_floor = shear
-        # contours BEFORE the warp, on the padded grid, so the lines drape over the
-        # standing terrain (they ride the raster). The interval still derives from
-        # the trimmed core's relief -- the padded band must not change which
-        # conventional interval the sheet uses.
-        if spec.contours:
-            core = elev[pad_top:pad_top+out_h, pad_x:pad_x+out_w]
-            rng = float(np.nanmax(core) - np.nanmin(core))
-            rgb = _draw_contours(rgb, elev, dpi, gmpi, range_m=rng)
-        elev_fill = _fill_nan(elev.astype("float32"))
-        band_px = band_m / gy
-        rgb, winner = _oblique_warp(rgb, elev_fill, s, z_floor, gy, band_px)
-        ctx = ObliqueCtx(s=s, z_floor=z_floor, band_px=band_px, gy=gy,
-                         elev=elev_fill, winner=winner, pad_x=pad_x,
-                         pad_top=pad_top, pad_bot=pad_bot, out_w=out_w, out_h=out_h)
     # trim the margin back to the exact crop
-    rgb = rgb[pad_top:pad_top+out_h, pad_x:pad_x+out_w, :]
+    core = (slice(pad_y, pad_y + out_h), slice(pad_x, pad_x + out_w))
+    rgb = rgb[core]
 
-    # optional elevation contours (classic path): over the relief, under water/tracks,
-    # computed on the SAME trimmed elevation window the relief was painted from
-    # (registration).
-    if spec.contours and ctx is None:
-        rgb = _draw_contours(rgb, elev[pad_top:pad_top+out_h, pad_x:pad_x+out_w],
-                             dpi, gmpi)
+    # optional elevation contours: over the relief, under water/tracks, computed on the
+    # SAME trimmed elevation window the relief was painted from (registration).
+    if spec.contours:
+        rgb = _draw_contours(rgb, elev[core], dpi, gmpi)
 
     # water sits on the relief, under the tracks (relief -> water -> tracks -> markers)
     if hydro is None:
@@ -3285,12 +2793,12 @@ def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
     # lake over the same place (a reservoir inside its own dry bed) the wet feature is
     # the one on top. Opt-in, and a plate with no playa.json paints nothing either way.
     if spec.dry_lakes:
-        himg = _draw_playa(himg, _load_playa(region_dir), spec, out_w, out_h, dpi, ctx=ctx)
-    himg = _draw_hydro(himg, hydro, spec, out_w, out_h, dpi, ctx=ctx)
-    return himg, ctx, hydro
+        himg = _draw_playa(himg, _load_playa(region_dir), spec, out_w, out_h, dpi)
+    himg = _draw_hydro(himg, hydro, spec, out_w, out_h, dpi)
+    return himg, hydro
 
 def _apply_labels(himg, spec: CompositionSpec, dpi: int, region_dir: str,
-                  hydro=None, labels=None, ctx=None, trim=None):
+                  hydro=None, labels=None, trim=None):
     """Named geography over a painted terrain sheet: on the terrain, under the
     route/markers (the journey stays the subject). Opt-in (spec.labels); terrain names
     come from labels.json, water names from hydro.
@@ -3304,7 +2812,7 @@ def _apply_labels(himg, spec: CompositionSpec, dpi: int, region_dir: str,
         labels = _load_labels(region_dir)
     if hydro is None:
         hydro = _load_hydro(region_dir)
-    return _draw_labels(himg, labels, hydro, spec, out_w, out_h, dpi, ctx=ctx, trim=trim)
+    return _draw_labels(himg, labels, hydro, spec, out_w, out_h, dpi, trim=trim)
 
 def _paint_base(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
                 hydro=None, labels=None, trim=None):
@@ -3315,24 +2823,22 @@ def _paint_base(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
 
     Now a composition of `_paint_terrain` + `_apply_labels`; this is the uncached
     reference path, and the cache's job is to be byte-identical to it."""
-    himg, ctx, hydro = _paint_terrain(spec, dpi, region_dir, cfg, hydro=hydro)
+    himg, hydro = _paint_terrain(spec, dpi, region_dir, cfg, hydro=hydro)
     himg = _apply_labels(himg, spec, dpi, region_dir, hydro=hydro, labels=labels,
-                         ctx=ctx, trim=trim)
+                         trim=trim)
     rgb = np.asarray(himg.convert("RGB"))
-    lum = _luminance(rgb)
-    return rgb, lum, ctx
+    return rgb, _luminance(rgb)
 
-def _paint_journey(base_rgb, spec, out_w, out_h, dpi, groups=None, ctx=None,
+def _paint_journey(base_rgb, spec, out_w, out_h, dpi, groups=None,
                    track_colors=None, ink_cache=None, ink_key=None):
     """The route layer for the given journey groups (None = all): inked tracks + those
     journeys' terminus pins, over the base. Does NOT mutate base_rgb (_ink_tracks copies
     it), so a time-lapse can paint prefix after prefix onto one base. Returns RGBA.
-    ctx (the plan-oblique warp) displaces the route with the standing terrain.
     track_colors (Journey Light): per-vertex ink colours for elevation/grade coloring."""
-    rgb = _ink_tracks(base_rgb, spec, out_w, out_h, dpi, groups=groups, ctx=ctx,
+    rgb = _ink_tracks(base_rgb, spec, out_w, out_h, dpi, groups=groups,
                       track_colors=track_colors, ink_cache=ink_cache, ink_key=ink_key)
     img = Image.fromarray(rgb, "RGB").convert("RGBA")
-    img = _draw_termini(img, spec, out_w, out_h, dpi, groups=groups, ctx=ctx)  # under markers
+    img = _draw_termini(img, spec, out_w, out_h, dpi, groups=groups)  # under markers
     return img
 
 def _furniture_stack_rects(spec, d, tx0, ty1, dpi, ty0=0):
@@ -3426,7 +2932,7 @@ def _profile_rect(spec, d, trim, dpi):
 def _draw_profile(img, spec, out_w, out_h, dpi, profile, trim=None):
     """The elevation-profile furniture (Journey Light): a DEM-sampled distance x elevation
     strip inset into the lower-left margin. Sheet-space and projection-independent (a 2-D
-    chart), so it is drawn AFTER any oblique warp and never displaces. `profile` is
+    chart), `profile` is
     (distance_m, elev_m); a strict no-op when it is None. trim is the furniture datum
     box (the trim box under bleed; the full sheet until then)."""
     if profile is None:
@@ -3506,13 +3012,11 @@ def _draw_panel_marks(img, spec, frames, dpi):
     return img
 
 
-def _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=False, ctx=None,
+def _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=False,
                     profile=None, paint=None, trim=None, watermark_text="PROOF"):
     """The layers ABOVE the route, identical across time-lapse frames: markers, photos,
     keyline, compass, title block, and the optional proof watermark. Returns RGB.
-    ctx displaces the anchored symbols with the plan-oblique terrain; the sheet
-    furniture (keyline / compass / cartouche / elevation profile) is sheet-space and
-    never displaces. `paint` is the grown paint-spec whose crop maps to the canvas
+    `paint` is the grown paint-spec whose crop maps to the canvas
     (ground-anchored markers/photos read it); `trim` is the trim box all furniture
     measures from. Both default to the no-bleed identity (paint = spec, trim = the
     full canvas), so a pre-feature poster is byte-identical.
@@ -3523,8 +3027,8 @@ def _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=False, ctx=None
     tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
     ftrim = panel_geo.furniture_trim_px(spec, dpi, (tx0, ty0, tx1, ty1))
     frames = panel_geo.frame_rects_px(spec, dpi, (tx0, ty0, tx1, ty1))
-    img = _draw_markers(img, paint, lum, out_w, out_h, dpi, ctx=ctx)
-    img = _draw_photos(img, paint, out_w, out_h, dpi, ctx=ctx,   # personal photos: the top layer
+    img = _draw_markers(img, paint, lum, out_w, out_h, dpi)
+    img = _draw_photos(img, paint, out_w, out_h, dpi,   # personal photos: the top layer
                        trim=(tx0, ty0, tx1, ty1), sheet=spec)
     if spec.profile:
         img = _draw_profile(img, spec, out_w, out_h, dpi, profile, trim=ftrim)
@@ -3590,32 +3094,10 @@ class Occupancy:
     dpi: float
     trim_px: tuple | None = None
 
-def _oblique_ctx(spec, dpi, region_dir, cfg):
-    """The plan-oblique context `_paint_terrain` builds, without painting the relief:
-    the same window, shear and winner buffer (the warp's winner depends on elevation
-    alone, so it is swept over a one-channel blank). None on the classic path."""
-    shear = _oblique_shear(region_dir, cfg, spec)
-    if shear is None:
-        return None
-    s, z_floor = shear
-    out_w, out_h = spec.pixel_size(dpi)
-    band_m = oblique_band_m(spec)
-    gy = (spec.crop[3] - spec.crop[1]) / out_h
-    elev, pad_x, pad_top, pad_bot, _gpp = _read_window(
-        region_dir, cfg, spec.crop, out_w, out_h, extra_south_px=_m.ceil(band_m / gy))
-    elev_fill = _fill_nan(elev.astype("float32"))
-    band_px = band_m / gy
-    _, winner = _oblique_warp(np.zeros(elev_fill.shape + (1,), np.uint8), elev_fill,
-                              s, z_floor, gy, band_px)
-    return ObliqueCtx(s=s, z_floor=z_floor, band_px=band_px, gy=gy, elev=elev_fill,
-                      winner=winner, pad_x=pad_x, pad_top=pad_top, pad_bot=pad_bot,
-                      out_w=out_w, out_h=out_h)
-
 def occupancy(spec, region_dir, dpi, cfg=None) -> Occupancy:
     """The occupied sheet at a working `dpi` for the open-ground photo layout: the
     route mask and the keep-out rects, on the canvas `rasterize` would paint. It paints
-    no relief: the route is a coverage raster of the tracks, and under High relief the
-    warp's context is rebuilt from the elevation window alone (_oblique_ctx). The rects
+    no relief: the route is a coverage raster of the tracks. The rects
     are the spec as given: a spec whose band is active reports the band's strip and,
     for a bottom band, the furniture in the upper left. Deterministic (invariant 3)."""
     if cfg is None:
@@ -3625,7 +3107,6 @@ def occupancy(spec, region_dir, dpi, cfg=None) -> Occupancy:
     out_w, out_h = paint.pixel_size(dpi)
     route = np.zeros((out_h, out_w), bool)
     if paint.tracks:
-        ctx = _oblique_ctx(paint, dpi, region_dir, cfg)
         groups = _journey_groups(paint)
         ink_w = max(1, round(_pt_to_px(paint.track_width_pt, dpi)))
         if len(groups) >= 2:                       # repeat journeys widen the line
@@ -3634,7 +3115,7 @@ def occupancy(spec, region_dir, dpi, cfg=None) -> Occupancy:
         clear = round(PHOTO_ROUTE_CLEARANCE_IN * dpi)
         every = [i for g in groups for i in g]
         route = _coverage(paint, out_w, out_h, ink_w + 2 * cas_pad + 2 * clear,
-                          [every], ctx=ctx) > GEO_ROUTE_PRESENT
+                          [every]) > GEO_ROUTE_PRESENT
     d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     rects = [tuple(int(v) for v in r)
              for r in _label_keepout(spec, d, out_w, out_h, dpi, trim=trim)]
@@ -3702,11 +3183,6 @@ def base_cache_key(spec, dpi, region_dir, cfg):
     payload = serialize.spec_to_json(spec)
     for name in BASE_KEY_MASK_ALWAYS:
         payload.pop(name, None)
-    # `hotspots` is inert on the terrain until the wash is on, and then only a mark's
-    # position reaches it: a new label or photo still hits (decision 9 of the wash's
-    # spec). A density spot that gains a label becomes a mark, and its position enters.
-    if spec.viewshed > 0:
-        payload["viewshed_observers"] = _sweep_inputs(spec.hotspots)
     # cfg is in the key, not just the file fingerprint. rasterize takes cfg as an
     # OVERRIDE (a caller can render a turntable as
     # {**cfg, "light_azimuth": az}), so the same spec + dpi + plate can legitimately
@@ -3726,9 +3202,8 @@ def base_cache_key(spec, dpi, region_dir, cfg):
 # test can only prove the mask is self-CONSISTENT -- a second test perturbs every masked
 # field and asserts the painted layer does not move.
 #
-# The base key is folded in whole (see ink_cache_key), which covers the crop, the dpi,
-# the plate and the one that actually matters: the plan-oblique context, which every
-# coverage raster is warped through and which is a pure function of the terrain.
+# The base key is folded in whole (see ink_cache_key), which covers the crop, the dpi
+# and the plate.
 INK_KEY_MASK_ALWAYS = (
     # point symbols, photo frames, the sheet frame -- _paint_overlays, above the route
     "marker_ring", "photo_frame_style", "photo_box_in", "keyline", "hotspots",
@@ -3769,28 +3244,6 @@ def ink_cache_key(spec, dpi, region_dir, cfg):
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _entry_bytes(rgb, ctx):
-    """What one cached terrain costs. The plan-oblique context is the swing factor: its
-    padded elevation and winner buffers are several times the trimmed sheet. Measured
-    on an 18x24 at 200 dpi: 69 MB of sheet against 185 MB of context."""
-    n = int(rgb.nbytes)
-    if ctx is not None:
-        n += int(ctx.elev.nbytes) + int(ctx.winner.nbytes)
-    return n
-
-def _freeze(rgb, ctx):
-    """Mark a cached terrain read-only. Nothing downstream writes to it today, so this
-    costs nothing -- and it converts a future in-place write from a silently poisoned
-    cache into an immediate exception. Applied on the miss path, so the tripwire fires
-    on the first render rather than only on a later hit.
-
-    `ctx` matters most here: unlike the pixels, the SAME context object is handed to
-    every request that hits, so an in-place write to it would leak across renders."""
-    rgb.flags.writeable = False
-    if ctx is not None:
-        ctx.elev.flags.writeable = False
-        ctx.winner.flags.writeable = False
-
 def _base_layer(paint, dpi, region_dir, cfg, hydro, labels, trim, base_cache):
     """`_paint_base` through the cache when one is supplied. `base_cache=None` -- every
     caller except the two proof endpoints -- is the pre-cache path, unchanged.
@@ -3807,7 +3260,7 @@ def _base_layer(paint, dpi, region_dir, cfg, hydro, labels, trim, base_cache):
     plane would be ~2.7x the size of the uint8 sheet it derives from.
 
     A render that RAISES (the off-DEM guard) is never cached -- and need not be, since
-    the guard reads only crop + plate + oblique band, all of which are in the key, so a
+    the guard reads only crop + plate, both of which are in the key, so a
     hit already implies it passed."""
     # Explicit hydro/labels are plate data the caller pre-loaded (the wallpaper bundle
     # reads them once for a dozen device sheets). They are NOT in the key -- only the
@@ -3822,22 +3275,23 @@ def _base_layer(paint, dpi, region_dir, cfg, hydro, labels, trim, base_cache):
     key = base_cache_key(paint, dpi, region_dir, cfg)
     hit = base_cache.get(key)
     if hit is not None:
-        terrain, ctx = hit
         # A fresh writable image every time: _apply_labels draws onto it in place, and
         # the cached plane is frozen. RGBA, not RGB -- _draw_hydro fills lakes at 235
         # alpha so the lakebed relief ghosts through, and _draw_glyph_rotated composites
         # curved labels with img.alpha_composite, which READS that destination alpha. A
         # curved name crossing a lake would land on different pixels if the alpha were
         # rebuilt as opaque, so the 25% an RGB plane would save is not available.
-        himg = Image.fromarray(np.array(terrain), "RGBA")
+        himg = Image.fromarray(np.array(hit), "RGBA")
     else:
-        himg, ctx, _ = _paint_terrain(paint, dpi, region_dir, cfg, hydro=None)
+        himg, _ = _paint_terrain(paint, dpi, region_dir, cfg, hydro=None)
         terrain = np.array(himg)      # a copy -- labels are about to draw onto himg
-        _freeze(terrain, ctx)
-        base_cache.put(key, (terrain, ctx), _entry_bytes(terrain, ctx))
-    himg = _apply_labels(himg, paint, dpi, region_dir, ctx=ctx, trim=trim)
+        # Read-only: an in-place write downstream raises instead of poisoning the cache,
+        # and on the first render rather than only on a later hit.
+        terrain.flags.writeable = False
+        base_cache.put(key, terrain, terrain.nbytes)
+    himg = _apply_labels(himg, paint, dpi, region_dir, trim=trim)
     rgb = np.asarray(himg.convert("RGB"))
-    return rgb, _luminance(rgb), ctx
+    return rgb, _luminance(rgb)
 
 
 def rasterize(spec: CompositionSpec, dpi: int, region_dir: str,
@@ -3851,7 +3305,7 @@ def rasterize(spec: CompositionSpec, dpi: int, region_dir: str,
     # bleed seam: content paints the grown sheet; furniture measures from the trim box
     paint, trim = sheet_geometry(spec, dpi)
     out_w, out_h = paint.pixel_size(dpi)
-    base_rgb, lum, ctx = _base_layer(paint, dpi, region_dir, cfg, hydro=hydro,
+    base_rgb, lum = _base_layer(paint, dpi, region_dir, cfg, hydro=hydro,
                                      labels=labels, trim=trim, base_cache=base_cache)
     # Journey Light DEM-derived layers (None unless the knob is on -> classic path):
     track_colors = _track_color_arrays(paint, region_dir, cfg)
@@ -3860,10 +3314,10 @@ def rasterize(spec: CompositionSpec, dpi: int, region_dir: str,
     # that is the spec the ink layer is painted from.
     ink_key = (ink_cache_key(paint, dpi, region_dir, cfg)
                if ink_cache is not None and ink_cache.enabled else None)
-    img = _paint_journey(base_rgb, paint, out_w, out_h, dpi, groups=None, ctx=ctx,
+    img = _paint_journey(base_rgb, paint, out_w, out_h, dpi, groups=None,
                          track_colors=track_colors, ink_cache=ink_cache,
                          ink_key=ink_key)  # all journeys
-    return _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=watermark, ctx=ctx,
+    return _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=watermark,
                            profile=profile, paint=paint, trim=trim,
                            watermark_text=watermark_text)
 

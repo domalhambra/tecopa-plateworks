@@ -14,7 +14,7 @@ from app.geo import (crs_to_overview_px, crop_px_to_crs_window,
                      overview_px_to_crs, starter_crop)
 from app.ingest import load_tracks, scan_waypoints, Track
 from app.density import hotspots
-from app.marks import is_mark, is_same_waypoint, observers, within
+from app.marks import is_mark, is_same_waypoint, within
 from app.spec import (CompositionSpec, SpecError, FINAL_DPI, EDITION_MAX,
                       TITLE_MAX_CHARS, year_span)
 # the cartouche's data-credit line; an order's default spec (app/orderspec.py) takes it
@@ -732,7 +732,7 @@ def _merge_waypoints(spots, waypoints):
 
 def _waypoints_off_plate(spots, region):
     """How many waypoints sit outside the plate's bounds rect. They stay on the session
-    (the wash and the poster decide what to do with them) but are counted, never silent;
+    but are counted, never silent;
     the same compare as _journeys_outside_plate."""
     b = region.cfg["bounds"]
     return sum(1 for s in spots if s.get("mark") is True
@@ -1138,20 +1138,6 @@ def _preset_or_422(preset_id: str, custom_px_w: int = 0, custom_px_h: int = 0,
                                  f"see GET /api/wallpapers/presets")
     return p
 
-def _wash_marks_or_422(spec):
-    """The wash costs ray work for every mark, and a session adds waypoints upload by
-    upload with nothing bounding them outside the manifest door (5,000 marks took 90 s
-    cold, in silence). So a proof that asks for the wash with more marks than a manifest
-    may carry says so, in a sentence the studio shows, and no mark is dropped. With the
-    wash off nothing is counted, and nothing changes."""
-    if not spec.viewshed > 0:
-        return
-    n, limit = len(observers(spec.hotspots)), provenance.MAX_MANIFEST_HOTSPOTS
-    if n > limit:
-        raise HTTPException(
-            422, f"This poster has {n:,} marks, and quieting unseen ground works with at "
-                 f"most {limit:,}. Start a new poster from fewer files, or turn the wash off.")
-
 @app.post("/api/proof")
 async def proof(session_id: str = Form(...),
                 x0: float = Form(...), y0: float = Form(...),
@@ -1164,7 +1150,7 @@ async def proof(session_id: str = Form(...),
                 track_color: str = Form(""), marker_size_in: float = Form(0.24),
                 marker_ring: float = Form(0.09), photo_style: str = Form("mat"),
                 furniture_scale: float = Form(1.0), terrain_depth: float = Form(1.0),
-                shadow_strength: float = Form(0.5), oblique: float = Form(0.0),
+                shadow_strength: float = Form(0.5),
                 # Looks (v1.13): the server default is the strict no-op, so a client
                 # that never sends them -- and every pre-feature file -- stays plain.
                 # New posters start subtle-on from the CLIENT (store.js).
@@ -1182,19 +1168,14 @@ async def proof(session_id: str = Form(...),
                 output: str = Form("print"), wallpaper_preset: str = Form(""),
                 custom_px_w: int = Form(0), custom_px_h: int = Form(0),
                 custom_ppi: float = Form(0.0), bleed: float = Form(0.0),
-                panels: int = Form(1), panel_gap: float = Form(0.0),
-                # The viewshed wash: server default 0.0 is off, so a client that never
-                # sends it, and every pre-feature file, paints as it always did.
-                viewshed: float = Form(0.0)):
+                panels: int = Form(1), panel_gap: float = Form(0.0)):
     # the Style panel's knobs: all picture decisions, so they ride the spec and the
     # final renders exactly the styled proof. Out-of-range values 422 via validate().
     style = {"track_width_pt": track_width_pt, "track_halo": track_halo,
              "marker_diameter_in": marker_size_in, "marker_ring": marker_ring,
              "photo_frame_style": photo_style, "furniture_scale": furniture_scale,
              "terrain_depth": terrain_depth, "shadow_strength": shadow_strength,
-             "oblique": oblique,
              "soft_light": soft_light, "haze_strength": haze_strength,
-             "viewshed": viewshed,
              "water_depth": water_depth, "dry_lakes": dry_lakes,
              # Journey Light picture decisions (the resolved sun is injected in _build_spec):
              "golden_strength": golden_strength, "profile": profile,
@@ -1223,7 +1204,6 @@ async def proof(session_id: str = Form(...),
                                    sun_azimuth=sun_azimuth_deg, sun_altitude=sun_altitude_deg)
     except SpecError as e:
         raise HTTPException(422, str(e))
-    _wash_marks_or_422(spec)
     t0 = time.time()
     try:
         png = _preview_png(spec, region.dir, _proof_dpi(spec), region.cfg)
@@ -1347,9 +1327,7 @@ async def wallpapers_submit(session_id: str = Form(...), presets: str = Form(...
         # proofed, and a render-time OffDemError would only surface inside the zip's
         # SKIPPED.txt -- probing here keeps the response's `skipped` list (which the
         # UI shows) the complete truth. The worker's per-item catch stays as backstop.
-        nan_frac = render._offdem_fraction(
-            region.dir, region.cfg, pspec.crop,
-            south_extend_m=render.oblique_south_extend_m(region.dir, region.cfg, pspec))
+        nan_frac = render._offdem_fraction(region.dir, region.cfg, pspec.crop)
         if nan_frac > render.MAX_OFFDEM_NAN_FRAC:
             skipped.append({"preset": pid, "reason":
                             f"the re-fit frame extends past the region's elevation "
@@ -1425,9 +1403,7 @@ def _timelapse_target(spec, region, wallpaper_preset, dpi):
         except SpecError as e:
             raise HTTPException(422, str(e))
         # the re-fit crop was never proofed: off-DEM probe now (as wallpapers_submit does)
-        nan_frac = render._offdem_fraction(
-            region.dir, region.cfg, tspec.crop,
-            south_extend_m=render.oblique_south_extend_m(region.dir, region.cfg, tspec))
+        nan_frac = render._offdem_fraction(region.dir, region.cfg, tspec.crop)
         if nan_frac > render.MAX_OFFDEM_NAN_FRAC:
             raise HTTPException(422, f"the {preset.name} frame extends past the region's "
                                 f"elevation data ({nan_frac * 100:.0f}% has no DEM coverage)")
@@ -1947,9 +1923,8 @@ def _proof_form_for(spec):
         "marker_size_in": f(spec.marker_diameter_in), "marker_ring": f(spec.marker_ring),
         "photo_style": spec.photo_frame_style,
         "furniture_scale": f(spec.furniture_scale), "terrain_depth": f(spec.terrain_depth),
-        "shadow_strength": f(spec.shadow_strength), "oblique": f(spec.oblique),
+        "shadow_strength": f(spec.shadow_strength),
         "soft_light": f(spec.soft_light), "haze_strength": f(spec.haze_strength),
-        "viewshed": f(spec.viewshed),
         "water_depth": f(spec.water_depth), "dry_lakes": bool(spec.dry_lakes),
         "light_mode": spec.light_mode, "golden_strength": f(spec.golden_strength),
         "profile": bool(spec.profile), "profile_height_in": f(spec.profile_height_in),
@@ -2039,12 +2014,10 @@ def _open_spec_session(spec, region, *, sources=(), edition=1, lineage=(), extra
                   "color": f"#{r:02x}{g:02x}{b:02x}", "marker": spec.marker_diameter_in,
                   "ring": spec.marker_ring, "photoStyle": spec.photo_frame_style,
                   "furniture": spec.furniture_scale, "terrain": spec.terrain_depth,
-                  "shadow": spec.shadow_strength, "oblique": spec.oblique,
+                  "shadow": spec.shadow_strength,
                   # Looks restore: a continued poster comes back with exactly the
                   # light it was printed with -- a pre-feature file restores 0/0.
                   "softLight": spec.soft_light, "haze": spec.haze_strength,
-                  # the wash restores as printed; a pre-feature file restores off.
-                  "viewshed": spec.viewshed,
                   # Water restore: a continued poster comes back with the water it
                   # was printed with; a pre-feature file restores flat + no playa.
                   "waterDepth": spec.water_depth, "dryLakes": spec.dry_lakes,

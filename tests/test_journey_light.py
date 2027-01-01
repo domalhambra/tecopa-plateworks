@@ -3,8 +3,7 @@
 
 - solar position matches a published ephemeris; the schedule/anchor are deterministic;
 - archival light + no profile + no coloring is a STRICT no-op (byte-identical render);
-- journey mode changes the render deterministically and composes with High relief
-  (proof==final under the warp, last-frame==still holds);
+- journey mode changes the render deterministically;
 - the elevation profile and track coloring are DEM-derived (reprint-safe) and off by
   default; waypoints and per-vertex timing survive ingest + serialize.
 """
@@ -111,7 +110,7 @@ def test_ingest_keeps_time_summit_and_waypoints():
     assert tr.t0 and tr.t1 and tr.lonlat is not None
     assert tr.coords_t is not None and np.isfinite(tr.coords_t).any()
     assert tr.summit_t is not None and tr.summit_ele is not None
-    wpts = ingest.load_waypoints(gpx, geo)
+    wpts = ingest.scan_waypoints(gpx, geo).spots
     assert len(wpts) == 1 and wpts[0]["label"] == "Camp" and wpts[0]["icon"] == "camp"
     # the debug route sends the timing as plain JSON: a vertex with no time is null
     sent = json.loads(json.dumps(serialize.track_to_json(tr)))
@@ -160,15 +159,6 @@ def test_coloring_off_is_noop_on_and_changes_track():
     col = _render(_spec(track_color_by="elevation"))
     assert not np.array_equal(flat, col)
     assert np.array_equal(flat, _render(_spec(track_color_by="none")))
-
-
-def test_journey_composes_with_high_relief():
-    j = dict(light_mode="journey", sun_azimuth_deg=250.0, sun_altitude_deg=14.0,
-             golden_strength=0.8, track_color_by="grade", profile=True)
-    flat = _render(_spec(**j))
-    obl = _render(_spec(oblique=0.8, **j))
-    assert not np.array_equal(flat, obl)              # the warp changed the picture
-    assert np.array_equal(obl, _render(_spec(oblique=0.8, **j)))  # deterministic
 
 
 def test_bad_light_values_rejected():

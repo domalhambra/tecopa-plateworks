@@ -138,9 +138,9 @@ def test_the_land_cover_is_read_once_when_on_and_never_when_off(tmp_path, monkey
 
     monkeypatch.setattr(render, "_biome_layers", counted)
     hydro = {"lakes": [], "rivers": []}
-    off, _, _ = render._paint_terrain(spec, 96, d, cfg, hydro=hydro)
+    off, _ = render._paint_terrain(spec, 96, d, cfg, hydro=hydro)
     assert calls == []
     spec.biome = True
-    on, _, _ = render._paint_terrain(spec, 96, d, cfg, hydro=hydro)
+    on, _ = render._paint_terrain(spec, 96, d, cfg, hydro=hydro)
     assert len(calls) == 1 and min(calls[0]) > 3 * 96, "one read, on the padded window"
     assert not np.array_equal(np.asarray(off), np.asarray(on))

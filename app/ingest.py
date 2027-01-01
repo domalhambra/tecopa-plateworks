@@ -359,13 +359,6 @@ def scan_waypoints(data: bytes, region: RegionGeo,
     return WaypointScan(spots, over_cap)
 
 
-def load_waypoints(data: bytes, region: RegionGeo,
-                   filename: str | None = None) -> list[dict]:
-    """The waypoints scan_waypoints keeps, as a plain list. Callers that need the
-    count left out over MAX_WAYPOINTS call scan_waypoints."""
-    return scan_waypoints(data, region, filename).spots
-
-
 def lonlat_extent(payloads) -> dict:
     """Raw lon/lat bounding box + a name prefill across (data, filename) payloads --
     the no-region parse behind /api/regions/plan. Malformed files are skipped, not
