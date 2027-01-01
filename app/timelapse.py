@@ -9,7 +9,7 @@ holds still. The final frame is the complete poster, pixel-identical to `/api/fi
 
 Cost: the static base (relief / contours / hydro / labels) is painted ONCE via
 `render._paint_base`; each frame re-inks only the route for its prefix onto that base
-(`render._paint_journey` copies the base, so it is never mutated) and re-applies the
+(`route.draw` copies the base, so it is never mutated) and re-applies the
 static overlays. A film therefore costs ~one full render plus N cheap route passes.
 
 Self-describing (the file is the artwork): the deliverable is an APNG -- a PNG -- so
@@ -31,9 +31,9 @@ import os
 import shutil
 
 import numpy as np
-from PIL import Image
 
-from app import provenance, render, solar
+from app import provenance, render, route, solar
+from app.canvas import Canvas
 from app.spec import CompositionSpec
 
 # Idle/overnight gaps longer than this collapse to this length in the reveal clock, so
@@ -85,34 +85,23 @@ FRAMES_BOUNDS = (2, 120)
 DURATION_MS_BOUNDS = (40, 10000)
 
 
-def _group_day(spec: CompositionSpec, group) -> str | None:
-    """The ISO day of a journey group -- delegates to `render._group_day`, the single
-    definition now shared with the weave order (`render._chrono_group_order`). The
-    reveal schedule below sorts by exactly the key that helper uses, so a weave film
-    reveals journeys in the same order it stacks them."""
-    return render._group_day(spec, group)
-
-
 def frame_plan(spec: CompositionSpec, max_frames: int = DEFAULT_MAX_FRAMES) -> list:
     """The list of journey-group prefixes to paint, oldest journey first:
 
     - a leader frame (the empty prefix -> bare terrain), always first;
     - then cumulative prefixes as journeys accumulate in day order (day-less journeys
       last, ties by canonical order), binned to at most `max_frames` frames total;
-    - the final prefix is EVERY journey, emitted in `_journey_groups` canonical order,
+    - the final prefix is EVERY journey, emitted in `route.journeys` canonical order,
       so the last frame is byte-identical to `render.rasterize` (coverage is summed
       per group and float addition order is load-bearing at the ULP level).
 
     A pure function of the spec (no clock, no RNG), so the same spec yields the same
     plan and thus the same film (invariant 3)."""
-    groups = render._journey_groups(spec)
+    groups = route.journeys(spec)
     n = len(groups)
     if n == 0:
         return [[]]                          # no journeys to reveal: a single bare frame
-    # reveal schedule: dated journeys first (ISO dates sort chronologically as text),
-    # day-less journeys last, ties broken by canonical index (stable).
-    order = sorted(range(n), key=lambda gi: (_group_day(spec, groups[gi]) is None,
-                                             _group_day(spec, groups[gi]) or "", gi))
+    oldest = route.oldest_first(spec, groups)
     max_frames = max(FRAMES_BOUNDS[0], min(int(max_frames), FRAMES_BOUNDS[1]))
     reveal_slots = max_frames - 1            # frames after the leader
     if n <= reveal_slots:
@@ -125,11 +114,10 @@ def frame_plan(spec: CompositionSpec, max_frames: int = DEFAULT_MAX_FRAMES) -> l
             counts.append(n)
     plan = [[]]                              # leader: bare terrain, a beat before frame 1
     for c in counts:
-        revealed = set(order[:c])
         # emit in CANONICAL order (not reveal order): the SET is the c oldest journeys,
-        # but at c == n the list is exactly _journey_groups(spec) -> the last frame is
+        # but at c == n the list is exactly route.journeys(spec) -> the last frame is
         # pixel-equal to the still poster. Order within a frame is visually irrelevant.
-        plan.append([groups[gi] for gi in range(n) if gi in revealed])
+        plan.append([g for g in groups if g in oldest[:c]])
     return plan
 
 
@@ -137,7 +125,7 @@ def render_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=None,
                   hydro=None, labels=None, plan=None):
     """Yield each film frame as a PIL RGB image: the static base is painted ONCE, then
     every prefix re-inks the route onto it and re-applies the overlays. The base is
-    never mutated (`_paint_journey` copies it), so frames are independent and
+    never mutated (`route.draw` copies it), so frames are independent and
     deterministic. Memory holds the base + one frame at a time (the encoder consumes
     this generator)."""
     spec.validate(dpi)
@@ -153,12 +141,14 @@ def render_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=None,
     # DEM-derived Journey Light layers (None unless the knob is on): pure functions of the
     # spec + plate, so one computation serves every frame and the last frame stays
     # pixel-equal to the still (coloring/profile survive into the film byte-for-byte).
-    track_colors = render._track_color_arrays(paint, region_dir, cfg)
-    profile = render._profile_data(paint, region_dir, cfg)
+    colours = route.track_colours(paint, region_dir, cfg)
+    canvas = Canvas(paint.crop, out_w, out_h, dpi)
+    profile = route.profile(paint, region_dir, cfg)
     if plan is None:
         plan = frame_plan(spec)
     for groups in plan:
-        img = render._paint_journey(base_rgb, paint, out_w, out_h, dpi, groups=groups, track_colors=track_colors)
+        strands = route.strands(paint, canvas, groups, colours)
+        img = route.draw(base_rgb, paint, canvas, groups, strands)
         yield render._paint_overlays(img, spec, lum, out_w, out_h, dpi,
                                      watermark=False, profile=profile,
                                      paint=paint, trim=trim)
@@ -232,10 +222,11 @@ def progressive_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=Non
     out_w, out_h = paint.pixel_size(dpi)
     base_rgb, lum = render._paint_base(paint, dpi, region_dir, cfg, hydro=hydro,
                                             labels=labels, trim=trim)
+    canvas = Canvas(paint.crop, out_w, out_h, dpi)
     for partial in progressive_reveal(paint, n_frames):
-        # partials differ only in tracks/track_days; the warp ctx is geometry-only,
-        # so the base's ctx is exact for every partial (and the closing full frame).
-        img = render._paint_journey(base_rgb, partial, out_w, out_h, dpi)
+        groups = route.journeys(partial)
+        img = route.draw(base_rgb, partial, canvas, groups,
+                         route.strands(partial, canvas, groups, None))
         yield render._paint_overlays(img, partial, lum, out_w, out_h, dpi,
                                      watermark=False, paint=partial, trim=trim)
 
@@ -318,15 +309,16 @@ def journey_light_frames(spec: CompositionSpec, track_times, anchor, dpi: int,
     reveal = (time_reveal(paint, track_times, n_frames) if mode == "diurnal"
               else progressive_reveal(paint, n_frames))
     schedule = solar.sun_schedule(anchor, len(reveal), mode)
+    canvas = Canvas(paint.crop, out_w, out_h, dpi)
     for fspec0, (az, alt) in zip(reveal, schedule):
         fspec = dataclasses.replace(fspec0, light_mode="journey",
                                     sun_azimuth_deg=az, sun_altitude_deg=alt)
         base_rgb, lum = render._paint_base(fspec, dpi, region_dir, cfg,
                                                 hydro=hydro, labels=labels, trim=trim)
-        tcolors = render._track_color_arrays(fspec, region_dir, cfg)
-        prof = render._profile_data(fspec, region_dir, cfg)
-        img = render._paint_journey(base_rgb, fspec, out_w, out_h, dpi,
-                                    track_colors=tcolors)
+        prof = route.profile(fspec, region_dir, cfg)
+        groups = route.journeys(fspec)
+        img = route.draw(base_rgb, fspec, canvas, groups, route.strands(
+            fspec, canvas, groups, route.track_colours(fspec, region_dir, cfg)))
         yield render._paint_overlays(img, fspec, lum, out_w, out_h, dpi,
                                      watermark=False, profile=prof,
                                      paint=fspec, trim=trim)

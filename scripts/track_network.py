@@ -670,7 +670,7 @@ def _story_plan(story: dict, pool: list[dict], n_trips: int) -> tuple[list[dict]
 def _story_trips(g: Graph, story: dict, pool: list[dict], bounds: tuple, n_trips: int,
                  index, centre: tuple, spacing: float, rng, year: int) -> tuple[list, int]:
     """A story's trips, as (trips, skipped). Slots come from `_trip_slots`, and no two
-    trips share a day, because `render._journey_groups` merges same-day tracks into one
+    trips share a day, because `route.journeys` merges same-day tracks into one
     visit. An outing slot takes the next destination: the pins in config
     order, then the seeded selection over the rest of the pool. A drive slot takes
     its named road and no destination. A pin that no road joins raises; an unpinned

@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from app import render, serialize
+from app import render, serialize, route
+from app.canvas import Canvas
 from app.spec import CompositionSpec, SpecError
 from conftest import synthetic_region
 
@@ -28,7 +29,9 @@ def _spec(tracks, **kw):
 
 def _ink(tracks, dpi=300, w=400, h=400, **kw):
     flat = np.full((h, w, 3), 128, np.uint8)
-    return render._ink_tracks(flat, _spec(tracks, **kw), w, h, dpi)
+    spec = _spec(tracks, **kw)
+    canvas = Canvas(spec.crop, w, h, dpi)
+    return route.ink(flat, spec, route.strands(spec, canvas, route.journeys(spec), None))
 
 
 H = np.array([[100.0, 500.0], [900.0, 500.0]])     # horizontal, through canvas mid (px y=200)

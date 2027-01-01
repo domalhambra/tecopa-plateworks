@@ -824,7 +824,7 @@ def valley_pass(elev, radius_px=VALLEY_RADIUS_PX):
     s = np.percentile(depth, 99) + 1e-9
     return np.clip(depth / s, 0, 1)              # 0..1, 1 = deep valley
 
-def grain(shape, cell_px, strength, seed):
+def grain(shape: tuple[int, int], cell_px: float, strength: float, seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
     h, w = shape
     small = rng.standard_normal((max(1, round(h / cell_px)),

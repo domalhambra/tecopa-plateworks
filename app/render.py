@@ -9,10 +9,12 @@ from rasterio.enums import Resampling
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
 from app.spec import CompositionSpec, OffDemError, year_span as spec_year_span
-from app.relief import (shaded_relief, grain, TEXTURE_RADIUS_M, VALLEY_RADIUS_M,
+from app.relief import (shaded_relief, TEXTURE_RADIUS_M, VALLEY_RADIUS_M,
                         _fill_nan, _resize_to, _bands, _fits)
-from app import provenance, serialize
+from app import provenance, route, serialize
+from app.canvas import Canvas
 from app import panels as panel_geo
+from app.route import TERMINUS_INK, TERMINUS_RING, TRACK_CASING, TRACK_INK
 
 MARGIN_FRAC = 0.06   # read a little past the crop so shadows entering the frame are correct
 # Fabricated-terrain guard (invariant 5 / red-team V1-1): if more than this fraction
@@ -25,30 +27,6 @@ MAX_OFFDEM_NAN_FRAC = 0.01
 # coverage verdict (invariant 1). Measuring on the DPI-scaled render window let a crop
 # marginally overhanging the DEM pass the proof yet be rejected at the final.
 OFFDEM_PROBE_PX = 384
-
-# ---- track cartography (V1-10 hybrid, approved by Dom): a pronounced desert-gold
-# route on a light paper halo. The halo is the mapping-app legibility move: it always
-# contrasts one way (light against terrain) while the gold contrasts the other, so
-# the route separates from ANY ground -- dark ridge or pale basin -- and reads from
-# across a room. All reach/softness values are in POINTS (invariant 2): the old
-# pixel-valued blur made the proof's halo softer than the final's.
-TRACK_INK = (214, 158, 58)      # desert gold -- warm, saturated, reads against earthy terrain
-TRACK_CASING = (246, 240, 226)  # paper halo under the gold line
-CASING_PAD_PT = 1.0             # halo reach beyond the line, in points
-CASING_BLUR_PT = 1.0            # halo softness, in points (was 1.4 px -- DPI-dependent)
-INK_FREQ_K = 2.5                # first pass inks near-solid; the cap does the limiting
-INK_EDGE_FEATHER_PT = 0.45      # soften the hard PIL edge, in points (was 0.6 px)
-INK_GRAIN = 0.16                # paper texture carried onto the line
-# "Lived in": a segment traveled on several distinct days physically WIDENS toward
-# WORN_WIDTH_FACTOR x the base width (a desire path), instead of only darkening.
-# Coverage counts one pass per track layer, so a same-day out-and-back stays base width.
-WORN_WIDTH_FACTOR = 1.6
-WORN_FREQ_K = 0.9               # how fast repeat days saturate the worn band
-# Journey terminus marks: a small dark pin with a paper ring at each track's start/end
-# -- a route with a beginning and an end reads as a story, not decoration.
-TERMINUS_INK = (54, 40, 30)     # the old dark umber, kept for the pins
-TERMINUS_RING = (246, 240, 226)
-# ----------------------------------------------------------------------------------
 
 # ---- water cartography: lakes filled flat, rivers as order-weighted lines ----
 WATER_FILL = (104, 128, 134)    # muted slate-blue, sits with the earthy palette
@@ -315,162 +293,6 @@ def _probe_dem(region_dir, cfg, rect):
         return ds.read(1, window=win, out_shape=(ph, pw),
                        resampling=Resampling.nearest, boundless=True, fill_value=np.nan)
 
-# ---- Journey Light (v1.9): DEM-derived track elevation, coloring, and profile ----
-# All reprint-safe: they read the authoritative region DEM at the tracks' CRS coords, so
-# they reproduce from (region, crop, tracks) alone -- no per-point data in the manifest.
-
-# A bulk point sample reads one window covering the points and gathers from it. Past
-# this many pixels the window would be the wasteful read (a trip spanning a whole
-# corridor plate), so it falls back to rasterio's per-point windowed sampling. ~64 MP
-# is a 256 MB float32 block -- the same order as one render window, well under the
-# render's own peak.
-DEM_SAMPLE_WINDOW_MAX_PX = 64_000_000
-
-def _sample_dem_open(ds, xy):
-    """`ds.sample()` for a whole (N, 2) coordinate array at once, on an already-open
-    dataset. rasterio's sampler issues ONE 1x1 windowed read per point -- ~1 s per
-    40k vertices here, and worse on a real tiled 3DEP plate where consecutive points
-    hit different tiles. This resolves every row/col with the same `rowcol` call the
-    sampler uses, reads the one window that covers them, and gathers; an out-of-raster
-    point gets the same `nodata or 0` fill rasterio yields. Same pixels, same values."""
-    from rasterio.transform import rowcol
-    from rasterio.windows import Window
-    rows, cols = rowcol(ds.transform, xy[:, 0], xy[:, 1])
-    rows = np.asarray(rows).ravel()
-    cols = np.asarray(cols).ravel()
-    out = np.full(xy.shape[0], (ds.nodata or 0), dtype=ds.dtypes[0])
-    inb = ((rows >= 0) & (rows < ds.height) & (cols >= 0) & (cols < ds.width))
-    if inb.any():
-        r, c = rows[inb], cols[inb]
-        r0, r1 = int(r.min()), int(r.max()) + 1
-        c0, c1 = int(c.min()), int(c.max()) + 1
-        if (r1 - r0) * (c1 - c0) <= DEM_SAMPLE_WINDOW_MAX_PX:
-            block = ds.read(1, window=Window(c0, r0, c1 - c0, r1 - r0))
-            out[inb] = block[r - r0, c - c0]
-        else:                                    # corridor-wide scatter: point reads
-            out[inb] = [ds.read(1, window=Window(int(cc), int(rr), 1, 1))[0, 0]
-                        for rr, cc in zip(r, c)]
-    return out
-
-def _sample_dem_elev(region_dir, cfg, xy, ds=None):
-    """DEM elevation (metres, NaN off-coverage) at each (x, y) CRS point. Samples the
-    native DEM, so it is DPI-independent -- proof and final agree by construction.
-    `ds` is an already-open dataset for this plate (a caller sampling several tracks
-    hands one in instead of re-opening the GeoTIFF per track)."""
-    xy = np.asarray(xy, dtype=float)
-    if xy.shape[0] == 0:
-        return np.zeros(0)
-    if ds is None:
-        with rasterio.open(os.path.join(region_dir, cfg["dem_path"])) as opened:
-            return _sample_dem_elev(region_dir, cfg, xy, ds=opened)
-    vals = np.asarray(_sample_dem_open(ds, xy), dtype=float)
-    if ds.nodata is not None:
-        vals[vals == ds.nodata] = np.nan
-    return vals
-
-# elevation ramp (low -> high): a legible teal -> green -> warm-gold -> pale climb that
-# reads over the paper terrain. grade ramp (diverging): steep DOWN cool -> flat gold ->
-# steep UP warm. Stops are (t in 0..1, (r, g, b)).
-_ELEV_RAMP = ((0.0, (46, 110, 120)), (0.35, (86, 150, 92)), (0.65, (206, 168, 74)),
-              (0.85, (208, 120, 66)), (1.0, (238, 226, 200)))
-_GRADE_RAMP = ((0.0, (70, 120, 176)), (0.5, (214, 158, 58)), (1.0, (188, 74, 60)))
-# |rise/run| that saturates the grade ramp. 10%, not the old 30%: a road or 4WD trip
-# runs about 2-8% (measured on tecopa_ca's demo journeys: median 1.7%, 90th percentile
-# 4.9%, 99th 8.5% per vertex), and at 30% all of it sat within a sixth of the flat
-# gold midpoint, which is also the default route colour, so the ramp read as a no-op
-# (sample-kit finding #3). A fixed constant rather than a scale taken from the
-# journey's own grades: the colour of a stretch never shifts when another journey
-# joins the sheet (Edition 2 adds ink, it does not repaint Edition 1), and the same
-# grade reads the same on every poster. Steep hiking trails saturate past 10%.
-GRADE_FULL_SCALE = 0.10
-
-def _ramp_array(stops, t):
-    """(N, 3) uint8: each value's colour between the stops around it. A value outside 0..1
-    is clamped, and one that is not finite takes the first stop."""
-    t = np.asarray(t, dtype=float)
-    t = np.where(np.isfinite(t), t, 0.0)
-    np.clip(t, 0.0, 1.0, out=t)
-    t0 = np.array([s[0] for s in stops[:-1]], dtype=float)
-    t1 = np.array([s[0] for s in stops[1:]], dtype=float)
-    c0 = np.array([s[1] for s in stops[:-1]], dtype=float)
-    c1 = np.array([s[1] for s in stops[1:]], dtype=float)
-    idx = np.clip(np.searchsorted(t1, t, side="left"), 0, len(t1) - 1)
-    span = t1[idx] - t0[idx]
-    f = np.where(span == 0.0, 0.0, (t - t0[idx]) / np.where(span == 0.0, 1.0, span))
-    vals = c0[idx] + (c1[idx] - c0[idx]) * f[:, None]
-    return np.rint(vals).astype(np.uint8)
-
-def _track_color_arrays(spec, region_dir, cfg):
-    """Per-vertex RGB (uint8, one row per track vertex) under spec.track_color_by, or None
-    for 'none'. 'elevation' colors by DEM height over the region range; 'grade' by the
-    signed DEM slope along the path. An off-DEM vertex falls back to the swatch."""
-    mode = spec.track_color_by
-    if mode == "none" or not spec.tracks:
-        return None
-    lo, hi = cfg["elevation_min"], cfg["elevation_max"]
-    swatch = np.array(spec.track_rgb, np.uint8)
-    out = []
-    # one open dataset for the whole trip: this used to re-open (and re-read the
-    # header/overviews of) the plate's GeoTIFF once per track segment.
-    with rasterio.open(os.path.join(region_dir, cfg["dem_path"])) as ds:
-        for track in spec.tracks:
-            track = np.asarray(track, float)
-            elev = _sample_dem_elev(region_dir, cfg, track, ds=ds)
-            n = track.shape[0]
-            if mode == "elevation":
-                norm = (elev - lo) / (hi - lo + 1e-9)
-                cols = _ramp_array(_ELEV_RAMP, norm)
-            else:                                            # grade
-                seg = np.hypot(np.diff(track[:, 0]), np.diff(track[:, 1]))
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    gseg = np.where(seg > 1e-6, np.diff(elev) / seg, 0.0)
-                g = np.zeros(n)
-                if n > 1:
-                    g[1:] = gseg
-                    g[0] = gseg[0]
-                norm = 0.5 + 0.5 * np.clip(g / GRADE_FULL_SCALE, -1.0, 1.0)
-                cols = _ramp_array(_GRADE_RAMP, norm)
-            bad = ~np.isfinite(elev)
-            if bad.any():
-                cols[bad] = swatch
-            out.append(cols)
-    return out
-
-def _track_color_field(spec, track_colors, out_w, out_h, width_px, pts=None):
-    """Sheet-space per-pixel ink COLOR for track coloring: each segment drawn in its
-    vertex colour over a swatch background.
-    Returns (out_h, out_w, 3) float 0..1 -- the per-pixel 'ink' the composite blends."""
-    base_swatch = tuple(int(c) for c in spec.track_rgb)
-    colimg = Image.new("RGB", (out_w, out_h), base_swatch)
-    dd = ImageDraw.Draw(colimg)
-    wpx = max(1, width_px)
-    if pts is None:
-        pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h)
-    for i in range(len(spec.tracks)):
-        cols = track_colors[i]
-        line = pts.points(i)
-        for k in range(len(line) - 1):
-            c = tuple(int(v) for v in cols[min(k + 1, len(cols) - 1)])
-            dd.line([line[k], line[k + 1]], fill=c, width=wpx, joint="curve")
-    return np.asarray(colimg, np.float32) / 255.0
-
-def _profile_data(spec, region_dir, cfg):
-    """(distance_m, elev_m) sampled along the whole journey (tracks concatenated in
-    canonical order) for the elevation-profile furniture, or None when off / empty.
-    DEM-sampled -> reprint-safe and registered to the rendered terrain."""
-    if not spec.profile or not spec.tracks:
-        return None
-    dists, d0 = [], 0.0
-    for track in spec.tracks:
-        track = np.asarray(track, float)
-        seg = np.hypot(np.diff(track[:, 0]), np.diff(track[:, 1]))
-        cum = np.concatenate([[0.0], np.cumsum(seg)]) + d0
-        d0 = cum[-1]
-        dists.append(cum)
-    coords = np.concatenate([np.asarray(t, float) for t in spec.tracks], axis=0)
-    elev = _sample_dem_elev(region_dir, cfg, coords)
-    return np.concatenate(dists), elev
-
 def _offdem_fraction(region_dir, cfg, crop):
     """Fraction of the crop (margin excluded) with no DEM coverage, on the fixed probe
     grid (invariant 5)."""
@@ -483,409 +305,6 @@ def _crs_to_px(x, y, crop, out_w, out_h):
     px = (x - crop[0]) / (crop[2]-crop[0]) * out_w
     py = (crop[3] - y) / (crop[3]-crop[1]) * out_h
     return px, py
-
-def _polyline_px(track, crop, out_w, out_h):
-    """A whole polyline projected to sheet pixels as a list of (px, py) tuples --
-    `_crs_to_px` for every vertex, done in numpy instead of a Python generator.
-    The arithmetic is the same expression on the same float64 values, so the points
-    are bit-identical; a route ribbon is rasterized four times per journey layer (ink,
-    halo, and both worn widths) and once per film frame, so this is the hottest pure-
-    Python loop on the route path."""
-    a = np.asarray(track, dtype=float)
-    if a.size == 0:                       # an empty track drew nothing before, either
-        return []
-    px = (a[:, 0] - crop[0]) / (crop[2] - crop[0]) * out_w
-    py = (crop[3] - a[:, 1]) / (crop[3] - crop[1]) * out_h
-    return list(zip(px.tolist(), py.tolist()))
-
-class _PolylineCache(dict):
-    """Projected sheet points for a spec's tracks, memoized by index for ONE
-    (crop, out_w, out_h) geometry -- the lifetime of a single `_ink_tracks`
-    call, where the same tracks are re-projected for every coverage raster and every
-    weave layer. Keyed by index because the geometry is fixed for the whole call."""
-    def __init__(self, tracks, crop, out_w, out_h):
-        super().__init__()
-        self._args = (tracks, crop, out_w, out_h)
-
-    def points(self, i):
-        pts = self.get(i)
-        if pts is None:
-            tracks, crop, out_w, out_h = self._args
-            pts = self[i] = _polyline_px(tracks[i], crop, out_w, out_h)
-        return pts
-
-def _journey_groups(spec):
-    """Group spec.tracks indices into journeys. Segments sharing a (non-None) day are
-    ONE journey -- a device splits a single outing into several trksegs at auto-pause,
-    and those must not read as separate visits. A day-less segment stays its own
-    journey. Specs without track_days (older sessions, direct callers) degrade to
-    one-journey-per-track, the pre-grouping behavior."""
-    days = list(spec.track_days or [])
-    days += [None] * (len(spec.tracks) - len(days))          # tolerate short lists
-    groups, by_day = [], {}
-    for i, day in enumerate(days[:len(spec.tracks)]):
-        if day is None:
-            groups.append([i])
-        elif day in by_day:
-            by_day[day].append(i)
-        else:
-            by_day[day] = [i]
-            groups.append(by_day[day])
-    return groups
-
-def _group_day(spec, group):
-    """The ISO day of a journey group (its first dated segment), or None if none of its
-    segments carry a date. `_journey_groups` already clusters by day, so a group is either
-    all one day or a single day-less segment. The one definition of a group's date, shared
-    by the weave order (below) and the time-lapse reveal order (timelapse.frame_plan)."""
-    days = list(spec.track_days or [])
-    days += [None] * (len(spec.tracks) - len(days))
-    for i in group:
-        if 0 <= i < len(days) and days[i]:
-            return days[i]
-    return None
-
-def _chrono_group_order(spec, groups):
-    """`groups` reordered oldest journey first: dated journeys in ISO-day order (date
-    strings sort chronologically as text), day-less journeys last, ties broken by the
-    group's position in `groups` (stable). A pure function of spec + groups, so the still
-    poster and every film frame weave in one agreed order. This is the same key
-    timelapse.frame_plan reveals journeys by -- chronology lives in this (lower) layer."""
-    order = sorted(range(len(groups)),
-                   key=lambda gi: (_group_day(spec, groups[gi]) is None,
-                                   _group_day(spec, groups[gi]) or "", gi))
-    return [groups[gi] for gi in order]
-
-def _coverage(spec, out_w, out_h, width_px, groups=None, pts=None):
-    """Anti-aliased per-pixel visit count: how many distinct JOURNEYS cover each
-    pixel. All segments of one journey draw onto one layer (self-overlap counts
-    once); summing layers makes overlap across journeys = frequency."""
-    if groups is None:
-        groups = [[i] for i in range(len(spec.tracks))]
-    if pts is None:                     # a direct caller: project this call's own points
-        pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h)
-    cov = np.zeros((out_h, out_w), np.float32)
-    for g in groups:
-        layer = Image.new("L", (out_w, out_h), 0)
-        d = ImageDraw.Draw(layer)
-        drew = False
-        for i in g:
-            line = pts.points(i)
-            if len(line) >= 2:
-                d.line(line, fill=255, width=max(1, width_px), joint="curve")
-                drew = True
-        if drew:
-            # accumulate through one scratch buffer: `cov` is up to 150 MB on a
-            # flagship final and this runs once per journey per width
-            lay = np.asarray(layer, np.float32)
-            lay /= 255.0
-            cov += lay
-    return cov
-
-@dataclass
-class _InkLayer:
-    """The rasters of ONE cased-and-inked strand, computed WITHOUT looking at the sheet.
-
-    This is the route-ink cache's seam (docs/superpowers/plans/2026-07-27-route-ink-cache.md).
-    Everything here is a pure function of the route, the crop, the dpi
-    context -- never of the terrain pixels or the place names painted under it -- so one
-    layer serves any base, and the 20 spec fields in `INK_KEY_MASK_ALWAYS` can be
-    perturbed without rebuilding it.
-
-    Three things are deliberately NOT folded in, because keeping them on the composite
-    side is what makes their knobs cache hits rather than misses:
-      - `spec.track_halo` scales `cas`; only whether it is ZERO changes this raster;
-      - `spec.track_max_darken` clips `op`;
-      - the terminus pins (`marker_diameter_in`) are outside `_ink_tracks` entirely.
-    """
-    shape: tuple                 # (out_h, out_w) of the sheet these rasters cover
-    cas: object                  # casing coverage, pre-halo-multiply; None when halo == 0
-    op: object                   # ink opacity, pre-darken-clip
-    gf: object                   # paper grain over the line
-    ink: object                  # per-pixel ink colour field, or None for the flat swatch
-
-
-def _ink_support(layer):
-    """Flat indices of the pixels this layer can change: where the ink opacity or the
-    casing coverage is non-zero. On an 18x24 at 200 dpi that is ~1% of the sheet, since
-    a route ribbon only covers the ground it was walked on.
-
-    ONE definition, deliberately, because two consumers depend on it agreeing:
-    `_ink_pack` drops `gf` and the colour field off this support, and
-    `_composite_ink_layer` is only sound in doing so if it blends over exactly the same
-    pixels. A second, drifting definition of "the support" is the bug this forecloses."""
-    support = layer.op != 0
-    if layer.cas is not None:
-        support |= layer.cas != 0
-    idx = np.flatnonzero(support).astype(np.int32)   # < 2^31 px by the MAX_OUTPUT ceiling
-    idx.flags.writeable = False
-    return idx
-
-
-def _ink_pack(layer):
-    """Compress a layer onto its SUPPORT for the cache: flat indices plus the values
-    there, instead of four dense planes that are ~99% zeros.
-
-    Measured on an 18x24 at 200 dpi, a route ribbon is non-zero on ~1% of the sheet
-    after the feather blur, so this is ~50x smaller -- the difference between a cache
-    that costs a few MB per composition and one that costs a few hundred.
-
-    `cas` and `op` round-trip exactly; that is what the support is defined from.
-    `gf` and the colour field do NOT -- off the support they come back as 0 rather than
-    their original values -- and that is sound rather than lucky: both are only ever
-    multiplied by an `op` that `gaussian_filter`'s finite support makes exactly 0.0
-    there, and `x * 1.0 + c * 0.0 == x` in float32. The COMPOSITE is byte-identical
-    even though two of the arrays are not, which is why the test asserts on the
-    composite. Packing is only ever applied to what goes INTO the cache: the uncached
-    path (every caller but the two proof endpoints) never pays for it."""
-    idx = _ink_support(layer)
-
-    def take(a):
-        if a is None:
-            return None
-        v = a.reshape(-1, a.shape[2])[idx] if a.ndim == 3 else a.reshape(-1)[idx]
-        v.flags.writeable = False    # the _freeze tripwire; see _ink_unpack
-        return v
-
-    return (layer.shape, idx, take(layer.cas), take(layer.op), take(layer.gf),
-            take(layer.ink))
-
-
-def _ink_unpack(packed):
-    """A packed layer back to dense rasters. Scatters into FRESH arrays every time, so
-    a cached layer is never handed out by reference and the composite can treat what it
-    gets as its own."""
-    shape, idx, cas, op, gf, ink = packed
-    h, w = shape
-
-    def dense(v):
-        if v is None:
-            return None
-        if v.ndim == 2:
-            out = np.zeros((h * w, v.shape[1]), v.dtype)
-            out[idx] = v
-            return out.reshape(h, w, v.shape[1])
-        out = np.zeros(h * w, v.dtype)
-        out[idx] = v
-        return out.reshape(h, w)
-
-    return _InkLayer(shape, dense(cas), dense(op), dense(gf), dense(ink))
-
-
-def _ink_pack_bytes(packed):
-    """What one packed layer costs the budget."""
-    return int(sum(a.nbytes for a in packed[1:] if a is not None))
-
-
-def _ink_layer(spec, out_w, out_h, dpi, groups, track_colors=None, pts=None):
-    """Build the `_InkLayer` for ONE set of journey `groups`. This is the single
-    definition of the casing -> ink math: `_ink_layers` calls it once for the whole
-    route (the summed still/film path) or once per journey in date order (the weave),
-    so the two paths can never drift as worn-width / track-coloring evolve.
-
-    `worn_possible = len(groups) >= 2`: a lone journey's coverage never exceeds 1, so
-    the worn (desire-path widening) terms are exactly zero and both worn rasterizations
-    are skipped (a flagship final saves ~4 s and ~300 MB). A per-journey weave layer is
-    therefore always a base-width strand -- repetition reads as stacked cased threads,
-    not one widened line.
-
-    The casing raster is built before the ink opacity, as it always was; only the BLEND
-    moved out (to `_composite_ink_layer`). Nothing here reads global RNG state -- `grain`
-    seeds its own generator -- so computing the two rasters back to back rather than
-    blending between them is byte-identical, not merely equivalent."""
-    ink_w = max(1, round(_pt_to_px(spec.track_width_pt, dpi)))
-    worn_w = max(ink_w + 2, round(ink_w * WORN_WIDTH_FACTOR))
-    pad = max(1, round(_pt_to_px(CASING_PAD_PT, dpi)))
-    feather = max(0.3, _pt_to_px(INK_EDGE_FEATHER_PT, dpi))
-    worn_possible = len(groups) >= 2
-
-    # per-journey coverage at both widths (overlap across journeys = frequency)
-    visits_base = gaussian_filter(_coverage(spec, out_w, out_h, ink_w, groups,
-                                            pts=pts), feather)
-
-    # 1) paper halo under the line (strength = the client's outline slider; 0 skips
-    #    the halo work entirely), following the worn width where paths repeat.
-    #    clip(cov)-1 at the halo width = presence of a 2nd+ journey -> the worn gate.
-    cas = None
-    if spec.track_halo > 0:
-        cas = np.clip(_coverage(spec, out_w, out_h, ink_w + 2 * pad, groups,
-                                pts=pts), 0, 1)
-        if worn_possible:
-            cas_worn = _coverage(spec, out_w, out_h, worn_w + 2 * pad, groups,
-                                 pts=pts)
-            cas = np.maximum(cas, np.clip(cas_worn - 1, 0, 1))
-            del cas_worn
-        cas = gaussian_filter(cas, max(0.3, _pt_to_px(CASING_BLUR_PT, dpi)))
-
-    # 2) the line: base width at near-solid ink; repeat journeys widen it (saturating)
-    op = 1.0 - np.exp(-INK_FREQ_K * visits_base)
-    del visits_base
-    if worn_possible:
-        visits_worn = gaussian_filter(_coverage(spec, out_w, out_h, worn_w, groups, pts=pts), feather)
-        op_worn = 1.0 - np.exp(-WORN_FREQ_K * np.clip(visits_worn - 1.0, 0.0, None))
-        op = np.maximum(op, op_worn)
-        del visits_worn, op_worn
-    gf = np.clip(grain((out_h, out_w), max(1.0, spec.grain_cell_in * dpi), INK_GRAIN, spec.seed), 0, 1)
-    # Journey Light track coloring: a per-pixel colour field (elevation/grade) replaces
-    # the flat swatch. None -> the classic single-swatch composite.
-    ink_field = None
-    if track_colors is not None and spec.track_color_by != "none":
-        ink_field = _track_color_field(spec, track_colors, out_w, out_h, ink_w,
-                                       pts=pts)
-    return _InkLayer((out_h, out_w), cas, op, gf, ink_field)
-
-
-def _ink_layers(spec, out_w, out_h, dpi, groups, track_colors=None):
-    """Every strand this route inks, in painting order: one layer per journey oldest ->
-    newest in weave mode, otherwise a single summed layer. One projection of the route
-    is shared by all of them (the ink, the halo, both worn widths, every weave strand).
-
-    A GENERATOR, and that is load-bearing rather than stylistic: in weave mode there is
-    one dense layer per journey and a chronicle can carry dozens, so yielding keeps the
-    peak at ONE dense layer -- exactly what it was before the seam existed. The cache
-    keeps the packed form instead, which is why it can afford to hold them all.
-
-    The list -- not the individual layer -- is the route-ink cache's unit, because it is
-    the whole of what `_ink_tracks` needs and what the key describes."""
-    pts = _PolylineCache(spec.tracks, spec.crop, out_w, out_h)
-    if spec.track_weave and len(groups) >= 2:
-        strands = [[g] for g in _chrono_group_order(spec, groups)]
-    else:
-        strands = [groups]
-    for s in strands:
-        yield _ink_layer(spec, out_w, out_h, dpi, s, track_colors=track_colors,
-                         pts=pts)
-
-
-def _cached_ink_layers(spec, out_w, out_h, dpi, groups, track_colors, ink_cache,
-                       ink_key):
-    """`_ink_layers` through the cache when one is supplied. `ink_cache=None` -- every
-    caller except the two proof endpoints -- is the pre-cache path exactly, so
-    `timelapse`, `mockups`, the wallpaper bundle and the final are untouched by
-    construction.
-
-    On a miss each layer is packed as it is produced and yielded dense in the same
-    breath, so a cold render pays one gather per raster and never holds more than it
-    used to. A hit scatters each packed layer back on demand, in the same one-at-a-time
-    order."""
-    if ink_cache is None or not ink_cache.enabled or ink_key is None:
-        yield from _ink_layers(spec, out_w, out_h, dpi, groups,
-                               track_colors=track_colors)
-        return
-    packed = ink_cache.get(ink_key)
-    if packed is not None:
-        for p in packed:
-            yield _ink_unpack(p)
-        return
-    packed = []
-    for layer in _ink_layers(spec, out_w, out_h, dpi, groups,
-                             track_colors=track_colors):
-        packed.append(_ink_pack(layer))
-        yield layer
-    ink_cache.put(ink_key, packed, sum(_ink_pack_bytes(p) for p in packed))
-
-
-def _composite_ink_layer(img, spec, layer):
-    """Composite one `_InkLayer` onto the float image `img` (0..1) as a cased, inked,
-    grained route, and return the new float image. The ONLY half of the ink chain that
-    reads the sheet -- which is exactly why the other half is cacheable.
-
-    The three spec values read here (`track_halo`, `track_max_darken`, `track_rgb`) are
-    the ones held OUT of the layer on purpose; see `INK_KEY_MASK_ALWAYS`.
-
-    Both blends run on the ink SUPPORT (~1% of the sheet), not the whole sheet, and that
-    is byte-identical rather than merely close: off the support `op` is exactly 0.0 --
-    `gaussian_filter` has finite support -- so the blend there is `img * 1.0 + col * 0.0`,
-    which IS `img` in float32. It is the same argument `_ink_pack` already rests on, and
-    it shares `_ink_support` with it so the two cannot disagree. The full-sheet form
-    spent ~99% of two alpha blends proving that x * 1 + c * 0 == x, on the one path that
-    the FINAL pays for as well as the proof.
-
-    Composites IN PLACE and returns the same array. `_ink_tracks` owns `img` (it copies
-    to float32 before the first layer), and a weave hands the same sheet through one call
-    per journey, so there is nothing here to copy defensively."""
-    idx = _ink_support(layer)
-    if idx.size == 0:                     # a spec with no inked pixels: nothing to do
-        return img
-    # reshape must be a VIEW for the scatter below to reach `img`; on a non-contiguous
-    # array it would silently copy and the ink would go nowhere.
-    if not img.flags.c_contiguous:
-        img = np.ascontiguousarray(img)
-    flat = img.reshape(-1, img.shape[2])
-    sub = flat[idx]
-    if layer.cas is not None:
-        casing_op = (spec.track_halo * np.clip(layer.cas.reshape(-1)[idx], 0, 1))[:, None]
-        casing_col = np.array(TRACK_CASING, np.float32) / 255.0
-        sub = sub * (1 - casing_op) + casing_col[None, :] * casing_op
-    op = np.clip(layer.op.reshape(-1)[idx], 0.0, spec.track_max_darken)
-    op = (op * layer.gf.reshape(-1)[idx])[:, None]
-    # alpha-blend toward the gold so the hue reads true and pronounced (a multiply
-    # toward gold would only darken the terrain to a muddy brown); grain in `op`
-    # keeps the paper texture so it still sits on the sheet rather than floating.
-    ink_field = layer.ink
-    if ink_field is not None:
-        sub = sub * (1 - op) + ink_field.reshape(-1, ink_field.shape[2])[idx] * op
-    else:
-        ink = np.array(spec.track_rgb, np.float32) / 255.0   # client's swatch; TRACK_INK default
-        sub = sub * (1 - op) + ink[None, :] * op
-    flat[idx] = sub
-    return img
-
-
-def _ink_tracks(rgb_u8, spec, out_w, out_h, dpi, groups=None, track_colors=None,
-                ink_cache=None, ink_key=None):
-    """Composite tracks as inked, cased lines that pick up the terrain texture and
-    paper grain instead of floating on top. Visitation is expressed as WIDTH: any
-    pass draws the base line near-solid; segments covered by 2+ distinct passes
-    swell toward the worn width, like a desire path (V1-10).
-
-    `groups` restricts the ink to a subset of journeys (a time-lapse prefix); None
-    means every journey -- the still-poster behavior. Does NOT mutate rgb_u8 (it
-    copies to float first), so a time-lapse can ink many prefixes onto one base.
-
-    In weave mode (spec.track_weave, >= 2 journeys) the journeys composite oldest ->
-    newest as SEPARATE cased strands, so each newer journey's paper halo knocks out the
-    older gold where they cross -- an honest over/under weave, newest on top. The weave
-    lives entirely here so BOTH the still and every film frame inherit it and the film's
-    last frame stays pixel-equal to the still. Otherwise (the default, or a single
-    journey) the whole route composites in ONE summed layer -- byte-identical to before."""
-    img = rgb_u8.astype(np.float32) / 255.0
-    # A time-lapse prefix is a subset of the journeys that is NOT derivable from the
-    # spec, so it cannot be in the key. Refusing to cache it keeps that true by
-    # construction rather than by convention -- the `hydro is not None` precedent in
-    # `_base_layer`, and the same direction as the mask: an unclassified input costs a
-    # miss, never a wrong hit.
-    prefix = groups is not None
-    groups = _journey_groups(spec) if groups is None else groups
-    for layer in _cached_ink_layers(spec, out_w, out_h, dpi, groups, track_colors,
-                                    None if prefix else ink_cache, ink_key):
-        img = _composite_ink_layer(img, spec, layer)
-    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
-
-def _draw_termini(img, spec, out_w, out_h, dpi, groups=None):
-    """A small dark pin with a paper ring at each JOURNEY's first and last point --
-    the start and end anchor the story (V1-10). Pause-split segments of one day form
-    one journey (see _journey_groups), so mid-route stop/resume points get no pin.
-    Sized off the track width (physical units) so proof and final agree.
-
-    `groups` restricts the pins to a subset of journeys (a time-lapse prefix); None
-    means every journey -- the still-poster behavior."""
-    d = ImageDraw.Draw(img, "RGBA")
-    # pin size rides the marker scale (physical), not the line width: at the old
-    # track-width-derived ~1.7 mm the "story anchors" were invisible at poster
-    # viewing distance (red-team). 0.42 x a 0.24 in marker ~ a 2.6 mm pin.
-    r = max(2.0, spec.marker_diameter_in * dpi * 0.21)
-    ring_w = max(1, round(r * 0.45))
-    for g in (_journey_groups(spec) if groups is None else groups):
-        segs = [spec.tracks[i] for i in g if len(spec.tracks[i]) >= 2]
-        if not segs:
-            continue
-        for x, y in (segs[0][0], segs[-1][-1]):     # journey start, journey end
-            px, py = _crs_to_px(x, y, spec.crop, out_w, out_h)
-            if 0 <= px <= out_w and 0 <= py <= out_h:
-                d.ellipse([px - r, py - r, px + r, py + r], fill=TERMINUS_INK + (255,),
-                          outline=TERMINUS_RING + (235,), width=ring_w)
-    return img
 
 # ---- rich markers (v1.1): labels, vector icons, pinned photos ----
 MARKER_FILL = (190, 158, 92)        # muted rabbitbrush gold disc
@@ -2313,10 +1732,9 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
     # the ribbon+halo width, so a name is kept off the journey it describes. Boolean so _place_point_label averages presence.
     route_mask = None
     if spec.label_place == "smart" and spec.tracks:
-        ink_w = max(1, round(_pt_to_px(spec.track_width_pt, dpi)))
-        cas_pad = max(1, round(_pt_to_px(CASING_PAD_PT, dpi)))
-        route_mask = (_coverage(spec, out_w, out_h, ink_w + 2 * cas_pad,
-                                _journey_groups(spec)) > GEO_ROUTE_PRESENT)
+        canvas = Canvas(spec.crop, out_w, out_h, dpi)
+        route_mask = route.coverage(canvas, spec.tracks, route.journeys(spec),
+                                    route.ribbon_px(spec, canvas)) > GEO_ROUTE_PRESENT
 
     # smart mode: a leader and its anchor dot stay out of each seam band of a set, as the
     # name does, and out of each open-ground photo frame. A leader into a gap strip points
@@ -2829,18 +2247,6 @@ def _paint_base(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
     rgb = np.asarray(himg.convert("RGB"))
     return rgb, _luminance(rgb)
 
-def _paint_journey(base_rgb, spec, out_w, out_h, dpi, groups=None,
-                   track_colors=None, ink_cache=None, ink_key=None):
-    """The route layer for the given journey groups (None = all): inked tracks + those
-    journeys' terminus pins, over the base. Does NOT mutate base_rgb (_ink_tracks copies
-    it), so a time-lapse can paint prefix after prefix onto one base. Returns RGBA.
-    track_colors (Journey Light): per-vertex ink colours for elevation/grade coloring."""
-    rgb = _ink_tracks(base_rgb, spec, out_w, out_h, dpi, groups=groups,
-                      track_colors=track_colors, ink_cache=ink_cache, ink_key=ink_key)
-    img = Image.fromarray(rgb, "RGB").convert("RGBA")
-    img = _draw_termini(img, spec, out_w, out_h, dpi, groups=groups)  # under markers
-    return img
-
 def _furniture_stack_rects(spec, d, tx0, ty1, dpi, ty0=0):
     """[(x0, y0, x1, y1)] boxes (x1, y1 exclusive) of the bottom-left furniture stack
     as painted: the cartouche plate, then the compass disc with the N label above the
@@ -3105,21 +2511,14 @@ def occupancy(spec, region_dir, dpi, cfg=None) -> Occupancy:
             cfg = json.load(f)
     paint, trim = sheet_geometry(spec, dpi)
     out_w, out_h = paint.pixel_size(dpi)
-    route = np.zeros((out_h, out_w), bool)
-    if paint.tracks:
-        groups = _journey_groups(paint)
-        ink_w = max(1, round(_pt_to_px(paint.track_width_pt, dpi)))
-        if len(groups) >= 2:                       # repeat journeys widen the line
-            ink_w = max(ink_w + 2, round(ink_w * WORN_WIDTH_FACTOR))
-        cas_pad = max(1, round(_pt_to_px(CASING_PAD_PT, dpi)))
-        clear = round(PHOTO_ROUTE_CLEARANCE_IN * dpi)
-        every = [i for g in groups for i in g]
-        route = _coverage(paint, out_w, out_h, ink_w + 2 * cas_pad + 2 * clear,
-                          [every]) > GEO_ROUTE_PRESENT
+    canvas = Canvas(paint.crop, out_w, out_h, dpi)
+    width = route.ribbon_px(paint, canvas, worn=len(route.journeys(paint)) >= 2)
+    drawn = route.coverage(canvas, paint.tracks, [list(range(len(paint.tracks)))],
+                           width + 2 * round(PHOTO_ROUTE_CLEARANCE_IN * dpi)) > GEO_ROUTE_PRESENT
     d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     rects = [tuple(int(v) for v in r)
              for r in _label_keepout(spec, d, out_w, out_h, dpi, trim=trim)]
-    return Occupancy(size_px=(out_w, out_h), route=route, rects=rects, dpi=float(dpi),
+    return Occupancy(size_px=(out_w, out_h), route=drawn, rects=rects, dpi=float(dpi),
                      trim_px=tuple(int(v) for v in trim))
 
 # ---- the base-layer cache (the store is app/basecache.py) ---------------------------
@@ -3160,7 +2559,7 @@ def _plate_fingerprint(region_dir, cfg):
 # cached terrain, so none of that reaches it any more and every one of these knobs hits
 # the cache -- place names on or off.
 BASE_KEY_MASK_ALWAYS = (
-    # route ink, point symbols, photo frames -- _paint_journey / _paint_overlays
+    # route ink, point symbols, photo frames -- route.draw / _paint_overlays
     "track_rgb", "track_halo", "track_max_darken", "track_color_by", "track_weave",
     "marker_diameter_in", "marker_ring", "photo_frame_style", "photo_box_in",
     "photo_layout", "photo_band_side", "keyline", "hotspots",
@@ -3208,7 +2607,7 @@ INK_KEY_MASK_ALWAYS = (
     # point symbols, photo frames, the sheet frame -- _paint_overlays, above the route
     "marker_ring", "photo_frame_style", "photo_box_in", "keyline", "hotspots",
     "photo_layout", "photo_band_side",
-    # the terminus pins DO read marker_diameter_in, but _draw_termini draws over the
+    # the terminus pins DO read marker_diameter_in, but route.pins draws over the
     # inked sheet rather than into the layer, so it is outside the cached unit
     "marker_diameter_in",
     # place names and the sheet furniture: painted under or over the route, never into
@@ -3227,13 +2626,13 @@ INK_KEY_MASK_ALWAYS = (
 )
 # Left in the key on purpose: track_rgb, track_color_by, track_weave, tracks,
 # track_days, track_width_pt. track_rgb is the one worth explaining -- under
-# track_color_by != "none" it is _track_color_field's swatch background AND its
+# track_color_by != "none" it is route._colour_field's swatch background AND its
 # off-DEM fallback, so it genuinely reaches the layer. Masking it only when colouring
 # is off would reintroduce exactly the conditional mask Phase 2 of the base-layer cache
 # dissolved, and for one discrete swatch picker rather than a dragged slider.
 
 def ink_cache_key(spec, dpi, region_dir, cfg):
-    """A stable digest of everything `_ink_layers` can see for this (spec, dpi, plate).
+    """A stable digest of everything `route.strands` can see for this (spec, dpi, plate).
     `spec` is the PAINT spec (post-bleed), because that is what it receives."""
     payload = serialize.spec_to_json(spec)
     for name in INK_KEY_MASK_ALWAYS:
@@ -3294,6 +2693,21 @@ def _base_layer(paint, dpi, region_dir, cfg, hydro, labels, trim, base_cache):
     return rgb, _luminance(rgb)
 
 
+def _strands(paint, canvas, region_dir, cfg, ink_cache) -> list[route.Strand]:
+    """The whole route's ink, from the cache when the proof loop hands one in."""
+    def build():
+        return route.strands(paint, canvas, route.journeys(paint),
+                             route.track_colours(paint, region_dir, cfg))
+    if ink_cache is None or not ink_cache.enabled:
+        return build()
+    key = ink_cache_key(paint, canvas.dpi, region_dir, cfg)
+    strands = ink_cache.get(key)
+    if strands is None:
+        strands = build()
+        ink_cache.put(key, strands, sum(s.nbytes for s in strands))
+    return strands
+
+
 def rasterize(spec: CompositionSpec, dpi: int, region_dir: str,
               watermark: bool = False, hydro=None, cfg=None, labels=None,
               base_cache=None, ink_cache=None,
@@ -3306,17 +2720,11 @@ def rasterize(spec: CompositionSpec, dpi: int, region_dir: str,
     paint, trim = sheet_geometry(spec, dpi)
     out_w, out_h = paint.pixel_size(dpi)
     base_rgb, lum = _base_layer(paint, dpi, region_dir, cfg, hydro=hydro,
-                                     labels=labels, trim=trim, base_cache=base_cache)
-    # Journey Light DEM-derived layers (None unless the knob is on -> classic path):
-    track_colors = _track_color_arrays(paint, region_dir, cfg)
-    profile = _profile_data(paint, region_dir, cfg)
-    # The ink key is built from the PAINT spec (post-bleed), like the base key, because
-    # that is the spec the ink layer is painted from.
-    ink_key = (ink_cache_key(paint, dpi, region_dir, cfg)
-               if ink_cache is not None and ink_cache.enabled else None)
-    img = _paint_journey(base_rgb, paint, out_w, out_h, dpi, groups=None,
-                         track_colors=track_colors, ink_cache=ink_cache,
-                         ink_key=ink_key)  # all journeys
+                                labels=labels, trim=trim, base_cache=base_cache)
+    canvas = Canvas(paint.crop, out_w, out_h, dpi)
+    strands = _strands(paint, canvas, region_dir, cfg, ink_cache)
+    img = route.draw(base_rgb, paint, canvas, route.journeys(paint), strands)
+    profile = route.profile(paint, region_dir, cfg)
     return _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=watermark,
                            profile=profile, paint=paint, trim=trim,
                            watermark_text=watermark_text)

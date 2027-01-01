@@ -79,11 +79,11 @@ def _route_cells(coords, offset=0.0) -> set:
 
 def repeats_a_route(tracks, track_days) -> bool:
     """True when two journeys share at least REPEAT_MIN_M of line: a road driven again, a
-    trail hiked twice. Segments of one day are one journey (render._journey_groups). Two
+    trail hiked twice. Segments of one day are one journey (route.group_by_day). Two
     grids half a cell apart read the line: on one grid alone, two traces of a road running
     along a cell line fall in neighbouring cells and share none."""
-    from app import render       # here, as in band_height_for
-    groups = render._journey_groups(SimpleNamespace(tracks=tracks, track_days=track_days))
+    from app import route        # here, as in band_height_for
+    groups = route.group_by_day(track_days, len(tracks))
     for offset in (0.0, REPEAT_CELL_M / 2):
         seen, shared = {}, set()
         for n, group in enumerate(groups):

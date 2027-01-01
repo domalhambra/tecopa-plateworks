@@ -59,7 +59,8 @@ def test_proof_track_treatment_is_a_faithful_scale_of_final():
     # final's. Whole-image MAD is dominated by terrain and cannot see this, so the
     # comparison is masked to the TRACK CORRIDOR (where the regression lives).
     # Two coincident distinct-day tracks exercise the worn-width path across DPIs.
-    from app import render as render_mod
+    from app import route
+    from app.canvas import Canvas
     cfg = _cfg(); bx = cfg["bounds"]
     cx = (bx[0]+bx[2])/2; cy = (bx[1]+bx[3])/2
     crop = (cx-13500, cy-18000, cx+13500, cy+18000)
@@ -74,7 +75,7 @@ def test_proof_track_treatment_is_a_faithful_scale_of_final():
     final = rasterize(spec, dpi=300, region_dir=REGION_DIR, hydro=no_water)
     final_ds = final.resize(proof.size, Image.LANCZOS)
     w, h = proof.size
-    corridor = render_mod._coverage(spec, w, h, width_px=12) > 0    # line + halo + slack
+    corridor = route.coverage(Canvas(crop, w, h, 96), spec.tracks, route.journeys(spec), 12) > 0    # line + halo + slack
     diff = np.abs(np.asarray(proof, np.float32) - np.asarray(final_ds, np.float32))
     mad = diff[corridor].mean()
     # calibrated on the real DEM: the physical-unit treatment measures 14.75 here;

@@ -15,7 +15,7 @@ import os
 import numpy as np
 import pytest
 
-from app import ingest, render, serialize, solar, timelapse
+from app import ingest, render, serialize, solar, timelapse, route
 from app.regions import discover
 from app.spec import CompositionSpec, SpecError
 
@@ -321,10 +321,10 @@ def test_grade_colouring_varies_on_road_grades(tmp_path):
                            crop=(600000.0, 4400000.0, 610000.0, 4420000.0),
                            print_w_in=9, print_h_in=18, native_resolution_m=10,
                            tracks=[up, down], hotspots=[], track_color_by="grade")
-    cols_up, cols_down = render._track_color_arrays(spec, str(tmp_path), cfg)
-    flat = np.array(render._GRADE_RAMP[1][1], float)
-    steep_up = np.array(render._GRADE_RAMP[2][1], float)
-    steep_down = np.array(render._GRADE_RAMP[0][1], float)
+    cols_up, cols_down = route.track_colours(spec, str(tmp_path), cfg)
+    flat = np.array(route.GRADE_RAMP[1][1], float)
+    steep_up = np.array(route.GRADE_RAMP[2][1], float)
+    steep_down = np.array(route.GRADE_RAMP[0][1], float)
 
     def reach(cols, end):          # how far from flat toward `end`, 0..1
         c = cols[len(cols) // 2].astype(float)
@@ -333,5 +333,5 @@ def test_grade_colouring_varies_on_road_grades(tmp_path):
     assert reach(cols_up, steep_up) >= 0.4
     assert reach(cols_down, steep_down) >= 0.4
     # the same spec colours the same bytes (invariant 3)
-    again = render._track_color_arrays(spec, str(tmp_path), cfg)
+    again = route.track_colours(spec, str(tmp_path), cfg)
     assert all(np.array_equal(a, b) for a, b in zip((cols_up, cols_down), again))

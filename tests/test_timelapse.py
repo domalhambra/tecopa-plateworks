@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from app import provenance, render, timelapse
+from app import provenance, render, timelapse, route
 from app.spec import CompositionSpec
 
 REGION_DIR = "regions/lassen_ca"
@@ -113,7 +113,7 @@ def test_frame_plan_leader_and_canonical_last():
     spec = _spec(n_journeys=4)
     plan = timelapse.frame_plan(spec, max_frames=40)
     assert plan[0] == []                                   # leader: bare terrain
-    assert plan[-1] == render._journey_groups(spec)        # last == canonical full (byte-eq)
+    assert plan[-1] == route.journeys(spec)        # last == canonical full (byte-eq)
     # cumulative and monotonic
     counts = [len(p) for p in plan]
     assert counts == sorted(counts) and counts[-1] == 4
@@ -123,7 +123,7 @@ def test_frame_plan_reveals_in_day_order_dayless_last():
     # day-less journey comes last.
     spec = _spec(n_journeys=4, days=["2024-08-01", "2024-05-01", None, "2024-06-01"])
     plan = timelapse.frame_plan(spec, max_frames=40)
-    groups = render._journey_groups(spec)
+    groups = route.journeys(spec)
     # the first revealed journey (plan[1]) is the earliest-dated one (2024-05-01 -> idx 1)
     first_revealed = plan[1][0]
     assert first_revealed == groups[1]
@@ -135,11 +135,11 @@ def test_frame_plan_bins_to_max_frames():
     spec = _spec(n_journeys=30)
     plan = timelapse.frame_plan(spec, max_frames=10)
     assert len(plan) <= 10
-    assert plan[-1] == render._journey_groups(spec)        # full poster still last
+    assert plan[-1] == route.journeys(spec)        # full poster still last
     assert plan[0] == []
 
 def test_frame_plan_degenerate_cases():
-    assert timelapse.frame_plan(_spec(n_journeys=1), 40) == [[], render._journey_groups(_spec(1))]
+    assert timelapse.frame_plan(_spec(n_journeys=1), 40) == [[], route.journeys(_spec(1))]
     # max_frames=2 -> leader + full only
     p = timelapse.frame_plan(_spec(n_journeys=8), max_frames=2)
     assert len(p) == 2 and p[0] == [] and len(p[1]) == 8

@@ -57,7 +57,7 @@ DEFAULT_MB = 512
 # The dense column is why the layer is stored on its support at all: at 50 journeys the
 # packed form is ~1% of it, which is the difference between a cacheable weave and an
 # uncacheable one. (After the feather blur a route ribbon is non-zero on ~1% of the
-# sheet; see render._ink_pack.)
+# sheet; see route.Strand.)
 #
 # Every row above is a SYNTHETIC journey -- a straight line across the sheet. A real GPX
 # track wanders, so it inks more of the sheet per journey. Re-measured 2026-07-27 on a
