@@ -27,7 +27,6 @@ is not local.
 Design: docs/superpowers/specs/2026-10-09-tecopa-cli-and-mcp-design.md."""
 from __future__ import annotations
 import collections
-import inspect
 import json
 import logging
 import math
@@ -235,7 +234,7 @@ def _session_detail(sid: str, data: dict, full: bool) -> dict:
 def build_router(*, queues: dict, caches: dict, started: float, forms: dict,
                  regions: dict, proof_form, crop_px) -> APIRouter:
     """`queues` maps a name to a ThreadJobQueue, `caches` a name to a BaseCache,
-    `started` is the engine's start time, `forms` maps a name to a route function,
+    `started` is the engine's start time, `forms` maps a route's name to its form fields,
     `regions` a region id to a Region. `proof_form` turns a spec into its /api/proof
     form fields, and `crop_px` turns a region's geo and a CRS crop into overview
     pixels: the two helpers /api/continue answers with. Passed in, not imported, so
@@ -336,8 +335,7 @@ def build_router(*, queues: dict, caches: dict, started: float, forms: dict,
     async def list_forms():
         # FastAPI ignores a form field it does not know. The tecopa tool refuses a
         # misspelled name against these lists and holds no copy of the names.
-        return {name: list(inspect.signature(fn).parameters)
-                for name, fn in forms.items()}
+        return forms
 
     @r.get("/caches")
     async def list_caches():

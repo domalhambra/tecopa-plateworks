@@ -196,10 +196,10 @@ def test_pdf_page_grows_by_the_bleed():
     """9x12 + 0.125 bleed @300 -> 2775x3675 px -> 666x882 pt page. Follows the
     MediaBox assertion pattern of tests/test_main.py."""
     import re
-    from app.main import _encode_final
+    from app.delivery import encode
     s = _spec(print_w_in=9, print_h_in=12, bleed_in=0.125)
     img = render.rasterize(s, 300, REGION_DIR)
-    pdf = _encode_final(img.convert("RGB"), "pdf")
+    pdf = encode(img.convert("RGB"), "pdf", None, 300)
     m = re.search(rb"/MediaBox\s*\[\s*0\s+0\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)", pdf)
     assert m and (round(float(m.group(1))), round(float(m.group(2)))) == (666, 882)
 

@@ -401,12 +401,6 @@ def test_a_proof_with_no_changes_saves_the_spec_prepare_proofed(client, order):
         orderspec.spec_hash(default)
 
 
-def test_main_keeps_the_credit_line_it_always_had():
-    from app import credit, main
-    assert main.credit_line is credit.credit_line
-    assert main.CREDIT_DATASETS is credit.CREDIT_DATASETS
-
-
 @pytest.mark.parametrize("error", ["paper", "spec"])
 def test_a_paper_table_or_spec_error_in_the_proof_still_saves(client, order, monkeypatch,
                                                               error):

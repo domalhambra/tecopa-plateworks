@@ -257,8 +257,8 @@ def test_the_final_path_does_not_use_the_cache():
     """A final renders at 300 dpi -- a different key, so it could never hit -- and the
     forever-contract is easier to keep if the final simply has no cache in it at all."""
     import inspect
-    from app import main as main_mod
-    assert "ink_cache" not in inspect.getsource(main_mod._render_to_blob)
+    from app import delivery
+    assert "ink_cache" not in inspect.getsource(delivery.final)
 
 
 def test_the_default_budget_holds_a_long_chronicle_at_both_proof_tiers():

@@ -190,7 +190,7 @@ def test_bundle_worker_writes_skipped_txt_and_keeps_survivors(monkeypatch):
     # the worker's per-item backstop: one device failing at RENDER time lands in
     # SKIPPED.txt while the others ship. Rasterize is faked (this is a logic test of
     # the skip/zip path, not a render test): the iphone's ppi raises, the rest paint.
-    from app import main as _main
+    from app import delivery, terrain
     cfg = json.load(open(os.path.join(REGION_DIR, "region.json")))
     base = _region_spec()
     bounds = tuple(cfg["bounds"])
@@ -202,25 +202,24 @@ def test_bundle_worker_writes_skipped_txt_and_keeps_survivors(monkeypatch):
         if spec.screen_ppi == 460.0:
             raise SpecError("no DEM under this refit")
         return Image.new("RGB", (8, 8), (10, 20, 30))
-    monkeypatch.setattr(_main.render, "rasterize", fake_rasterize)
-    _main._render_bundle_to_blob(items, REGION_DIR, "test/of_bundle.zip", cfg, [], True)
-    z = zipfile.ZipFile(io.BytesIO(open(_main.BLOBS.path("test/of_bundle.zip"), "rb").read()))
+    monkeypatch.setattr(delivery.render, "rasterize", fake_rasterize)
+    plate, record = terrain.Plate(REGION_DIR, cfg), delivery.Record([], [], None)
+    z = zipfile.ZipFile(io.BytesIO(delivery.bundle(items, plate, record)))
     assert sorted(z.namelist()) == ["SKIPPED.txt", "a_desktop.png"]
     note = z.read("SKIPPED.txt").decode()
     assert "b_iphone.png" in note and "no DEM" in note
     # every device failing is a real error (the zip must not ship empty-but-"done")
     def all_fail(spec, dpi, region_dir, **kw):
         raise SpecError("nope")
-    monkeypatch.setattr(_main.render, "rasterize", all_fail)
+    monkeypatch.setattr(delivery.render, "rasterize", all_fail)
     with pytest.raises(RuntimeError):
-        _main._render_bundle_to_blob(items, REGION_DIR, "test/of_bundle2.zip", cfg, [], True)
+        delivery.bundle(items, plate, record)
 
 
 def test_bundle_response_reports_skips_and_fit_growth(monkeypatch):
     # the pre-enqueue truth the UI shows: a preset that can't re-fit lands in
     # `skipped` with its reason; every rendered device reports how far its re-fit
     # crop grew from the proofed frame (crop_growth, area ratio >= ~1.0).
-    from app import main as _main
     c = _client(); j = _upload(c)
     r = c.post("/api/proof", data={"session_id": j["session"], **_crop(j),
                                    "print_w": 9, "print_h": 12})
@@ -230,7 +229,7 @@ def test_bundle_response_reports_skips_and_fit_growth(monkeypatch):
         if preset.id == "iphone":
             raise SpecError("region too small for this device")
         return real(spec, preset, bounds)
-    monkeypatch.setattr(_main.wallpaper, "spec_for_preset", picky)
+    monkeypatch.setattr(wallpaper, "spec_for_preset", picky)
     sub = c.post("/api/wallpapers/submit",
                  data={"session_id": j["session"], "presets": "desktop_fhd,iphone"})
     assert sub.status_code == 200, sub.text
@@ -241,7 +240,7 @@ def test_bundle_response_reports_skips_and_fit_growth(monkeypatch):
     assert [f["preset"] for f in body["fitted"]] == ["desktop_fhd"]
     assert body["fitted"][0]["crop_growth"] >= 0.9          # a real, reported ratio
     # ...and when NO device fits, the submit itself is an honest 422
-    monkeypatch.setattr(_main.wallpaper, "spec_for_preset",
+    monkeypatch.setattr(wallpaper, "spec_for_preset",
                         lambda s, p, b: (_ for _ in ()).throw(SpecError("too small")))
     r = c.post("/api/wallpapers/submit",
                data={"session_id": j["session"], "presets": "desktop_fhd,iphone"})
@@ -252,7 +251,7 @@ def test_bundle_response_reports_skips_and_fit_growth(monkeypatch):
 # ---- share-twin color contracts: read the tags back, don't trust the flags ----
 
 def test_webp_twin_carries_the_srgb_profile():
-    from app.main import SRGB_PROFILE
+    from app.delivery import SRGB_PROFILE
     frames = [Image.new("RGB", (32, 48), c) for c in ((240, 20, 20), (20, 240, 20))]
     data = timelapse.encode_webp(frames, icc_profile=SRGB_PROFILE)
     assert Image.open(io.BytesIO(data)).info.get("icc_profile") == SRGB_PROFILE

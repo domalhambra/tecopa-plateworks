@@ -11,7 +11,6 @@ import os
 import numpy as np
 import pytest
 import rasterio
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pyproj import Transformer
 from rasterio.transform import from_bounds
@@ -147,12 +146,11 @@ def test_manifest_region_gate_refuses_a_drifted_plate_before_the_pack_check(tmp_
     """Reprint and continue resolve their plate here. Geometry is checked BEFORE the
     pack-version comparison, so allow_plate_mismatch can never walk past an orphan."""
     from types import SimpleNamespace
-    from app import reopen
+    from app import regions, reopen
     plates(orphan=_plate(tmp_path, "orphan", GOOD, SHIFTED))
     spec = SimpleNamespace(region_id="orphan", labels=False, biome=False, dry_lakes=False)
-    with pytest.raises(reopen.PlateNotReadyError) as ei:
+    with pytest.raises(regions.PlateNotReadyError) as ei:
         reopen.resolve_plate(spec, "reprint", {}, main.REGIONS,
                              allow_plate_mismatch=True)
-    http = main._reopen_http(ei.value)
-    assert http.status_code == 503
-    assert http.detail.startswith("Plate orphan can't render:")
+    assert main._STATUS[type(ei.value)] == 503
+    assert str(ei.value).startswith("Plate orphan can't render:")

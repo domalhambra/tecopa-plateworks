@@ -383,9 +383,8 @@ _ROUND_TRIP_SKIP = {"edition", "crop"}
 _NOT_IN_PROOF_FORM = {"session_id", "x0", "y0", "x1", "y1", "sun_hour"}
 
 def _proof_params():
-    import inspect
-    from app import main
-    return set(inspect.signature(main.proof).parameters)
+    from app.compose import ProofForm
+    return set(ProofForm.names())
 
 def _as_form(proof_form):
     """proof_form the way a multipart form sends it: a boolean is "true"/"false"."""

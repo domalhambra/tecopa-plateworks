@@ -465,7 +465,8 @@ def test_final_blob_seam_srgb_and_dpi():
     r = c.post("/api/final", data={"session_id": j["session"]})
     assert r.status_code == 200
     assert not os.path.exists(os.path.join(REGION_DIR, f"final_{j['session']}.png"))
-    from app.main import BLOBS, download_name
+    from app.delivery import name as download_name
+    from app.main import BLOBS
     from app import session as sess_mod
     # the key's basename is the self-documenting download name (pure spec function)
     assert BLOBS.exists(
@@ -559,11 +560,11 @@ def test_auto_docs_are_switched_off():
 def test_a_huge_integer_is_not_a_finite_coordinate():
     """A hotspot x of 400 digits in a crafted file made /api/continue answer 500:
     math.isfinite raises OverflowError on an integer no float can hold."""
-    from app import reopen
-    assert reopen.finite_number(10 ** 400) is False and reopen.finite_number(-(10 ** 400)) is False
-    assert reopen.finite_number(3) and reopen.finite_number(2.5) and reopen.finite_number(-0.0)
+    from app.spec import finite_number
+    assert finite_number(10 ** 400) is False and finite_number(-(10 ** 400)) is False
+    assert finite_number(3) and finite_number(2.5) and finite_number(-0.0)
     for bad in (True, None, "3", float("nan"), float("inf"), [1]):
-        assert reopen.finite_number(bad) is False
+        assert finite_number(bad) is False
 
 
 

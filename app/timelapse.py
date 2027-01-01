@@ -120,7 +120,7 @@ def frame_plan(spec: CompositionSpec, max_frames: int = DEFAULT_MAX_FRAMES) -> l
     return plan
 
 
-def render_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=None,
+def render_frames(spec: CompositionSpec, dpi: float, region_dir: str, cfg=None,
                   hydro=None, labels=None, plan=None):
     """Yield each film frame as a PIL RGB image: the static base is painted ONCE, then
     every prefix re-inks the route onto it and re-applies the overlays. The base is
@@ -198,7 +198,7 @@ def progressive_reveal(spec: CompositionSpec, n_frames: int,
     return schedule
 
 
-def progressive_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=None,
+def progressive_frames(spec: CompositionSpec, dpi: float, region_dir: str, cfg=None,
                        n_frames: int = 48, hydro=None, labels=None):
     """Render the progressive_reveal schedule: the terrain base is painted ONCE (as for
     the film), then each partial spec's route is inked onto it -- so the pen draws the
@@ -274,7 +274,7 @@ def time_reveal(spec: CompositionSpec, track_times, n_frames: int,
     return frames
 
 
-def journey_light_frames(spec: CompositionSpec, track_times, anchor, dpi: int,
+def journey_light_frames(spec: CompositionSpec, track_times, anchor, dpi: float,
                          region_dir: str, cfg=None, motion: str = "auto",
                          hydro=None, labels=None, n_frames: int = DEFAULT_MAX_FRAMES):
     """The Journey Light film: the line grows while the sun travels with the hike. Diurnal

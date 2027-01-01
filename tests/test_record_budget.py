@@ -5,7 +5,7 @@ A square-cut photo embeds large, so many of them can push a manifest past PIL's 
 text chunk, and the file would stop reopening (scripts/track_network.py says why the
 record must open with plain PIL). The studio's PNG final was held to the budget first
 (Plan B). The time-lapse APNG and the wallpaper bundle now go through the same code
-(main._final_with_record): their photos share the 900,000-byte budget, the file reopens
+(delivery.with_record): their photos share the 900,000-byte budget, the file reopens
 with provenance.extract, and a record that cannot be made is a 422 with no job. A file
 with no manifest (WebP, MP4, a share copy) skips the budget, and a file with no photo
 is made as it always was."""
@@ -17,11 +17,11 @@ import zipfile
 
 import numpy as np
 import pytest
-from fastapi import HTTPException
 from PIL import Image
 
 from app import main as _main
-from app import provenance, session, timelapse, wallpaper
+from app import delivery, provenance, session, timelapse, wallpaper
+from app.spec import SpecError
 
 REGION_DIR = "regions/lassen_ca"
 BUDGET = provenance.MAX_RECORD_MANIFEST_BYTES
@@ -109,7 +109,7 @@ def _record_size(manifest):
 def test_the_plain_embedding_of_many_square_photos_is_over_the_budget(photos):
     # the premise of every test below: without the budget these files would not reopen
     spec = _pin_photos(_stamped(_client()), photos)
-    plain = _main._embed_photos(spec, 96)
+    plain, _ = delivery.with_record(spec, 96, None)
     assert _record_size(provenance.build_manifest(plain, [], None)) > BUDGET
 
 
@@ -118,8 +118,8 @@ def test_a_film_record_keeps_its_animation_block_and_the_budget(photos):
     spec = _pin_photos(sid, photos)
     anim = timelapse.animation_meta(dpi=96, default_image=True, max_frames=15, step_ms=220,
                                     hold_ms=2500, leader_ms=700)
-    final, manifest = _main._final_with_record(spec, 96, [], True, [], None,
-                                               animation=anim, what="film")
+    final, manifest = delivery.with_record(spec, 96, delivery.Record([], [], None),
+                                           animation=anim, what="film")
     assert manifest["animation"] == anim
     assert _record_size(manifest) <= BUDGET
     assert provenance.manifest_reads_back(manifest)
@@ -128,11 +128,9 @@ def test_a_film_record_keeps_its_animation_block_and_the_budget(photos):
 
 def test_a_record_the_tracks_fill_says_film_not_final(photos):
     spec = _pin_photos(_stamped(_client()), photos)
-    with pytest.raises(HTTPException) as e:
-        _main._final_with_record(spec, 96, [{"filename": "x" * 950_000, "sha256": "",
-                                             "bytes": 1}], True, [], None, what="film")
-    assert e.value.status_code == 422
-    assert "make the film as a share copy" in e.value.detail
+    full = delivery.Record([{"filename": "x" * 950_000, "sha256": "", "bytes": 1}], [], None)
+    with pytest.raises(SpecError, match="make the film as a share copy"):
+        delivery.with_record(spec, 96, full, what="film")
 
 
 # ---- the time-lapse route ----
@@ -176,9 +174,8 @@ def test_a_share_twin_skips_the_budget(photos, monkeypatch, fmt):
     sid = _stamped(c)
     _pin_photos(sid, photos[:3])
     seen = []
-    real = _main._final_with_record
-    monkeypatch.setattr(_main, "_final_with_record",
-                        lambda *a, **k: seen.append(1) or real(*a, **k))
+    real = provenance.manifest_fits
+    monkeypatch.setattr(provenance, "manifest_fits", lambda m: seen.append(1) or real(m))
     sub = c.post("/api/timelapse/submit", data={"session_id": sid, "max_frames": 3,
                                                  "format": fmt})
     assert sub.status_code == 200, sub.text
@@ -199,11 +196,9 @@ def test_a_film_without_photos_is_byte_identical_to_the_worker_alone(monkeypatch
     s = _await_job(c, sub.json()["job"])
     assert s["state"] == "done", s
     routed = c.get(s["result"]).content
-    tspec, rdir, key, dpi, pacing, sources, embed, lineage, rp = sent[0][:9]
+    _key, make, tspec, dpi, pacing, out, rdir = sent[0]
     assert tspec.hotspots == st["spec"].hotspots                  # nothing was changed
-    _main._render_timelapse_to_blob(st["spec"], rdir, "test/rb_direct.png", dpi, pacing,
-                                    sources, embed, lineage, rp, default_image=True)
-    assert routed == open(_main.BLOBS.path("test/rb_direct.png"), "rb").read()
+    assert routed == make(st["spec"], dpi, pacing, out, rdir)
 
 
 # ---- the wallpaper bundle route ----
@@ -215,7 +210,7 @@ def test_a_bundle_of_many_photos_reopens_each_device_file_in_the_budget(photos):
                   km_wide=15.0)
     spec = _pin_photos(sid, photos[:12])
     # the budget binds: at the phone's 460 ppi the plain embedding is past it
-    assert _record_size(provenance.build_manifest(_main._embed_photos(spec, 460.0),
+    assert _record_size(provenance.build_manifest(delivery.with_record(spec, 460.0, None)[0],
                                                   [], None)) > BUDGET
     sub = c.post("/api/wallpapers/submit", data={"session_id": sid,
                                                   "presets": "iphone,desktop_fhd"})
@@ -253,9 +248,8 @@ def test_a_share_copy_bundle_skips_the_budget(photos, monkeypatch):
     sid = _stamped(c)
     _pin_photos(sid, photos[:3])
     seen = []
-    real = _main._final_with_record
-    monkeypatch.setattr(_main, "_final_with_record",
-                        lambda *a, **k: seen.append(1) or real(*a, **k))
+    real = provenance.manifest_fits
+    monkeypatch.setattr(provenance, "manifest_fits", lambda m: seen.append(1) or real(m))
     sub = c.post("/api/wallpapers/submit", data={"session_id": sid, "presets": "desktop_fhd",
                                                   "embed_spec": "false"})
     assert sub.status_code == 200, sub.text
@@ -274,15 +268,13 @@ def test_a_bundle_without_photos_is_byte_identical_to_the_worker_alone(monkeypat
     s = _await_job(c, sub.json()["job"])
     assert s["state"] == "done", s
     routed = c.get(s["result"]).content
-    items, rdir, key, cfg, sources, embed, lineage, rp = sent[0][:8]
+    _key, make, items, plate, record = sent[0]
     assert [i[0].hotspots for i in items] == [st["spec"].hotspots]
     # the same items, as the route built them before this change: the photo-less spec as is
     plain = [(dataclasses.replace(spec, hotspots=list(st["spec"].hotspots)), name)
              for spec, name in items]
-    _main._render_bundle_to_blob(plain, rdir, "test/rb_bundle_direct.zip", cfg, sources,
-                                 embed, lineage, rp)
     # the zip stamps each member with the clock, so compare the members, not the container
-    direct = zipfile.ZipFile(_main.BLOBS.path("test/rb_bundle_direct.zip"))
+    direct = zipfile.ZipFile(io.BytesIO(make(plain, plate, record)))
     got = zipfile.ZipFile(io.BytesIO(routed))
     assert got.namelist() == direct.namelist()
     assert all(got.read(n) == direct.read(n) for n in got.namelist())

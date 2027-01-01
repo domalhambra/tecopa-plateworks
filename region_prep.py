@@ -107,7 +107,7 @@ def slice_overlap_deg(resolution_m):
         return 0.03
     return min(0.03, max(0.002, 300 * resolution_m / 111_320.0))
 
-def plan_build(bbox_4326, dst_crs, resolution_m=None):
+def plan_build(bbox_4326, dst_crs, resolution_m=None) -> dict:
     """Everything main() needs to know before fetching: the DEM resolution (auto =
     finest of DEM_RES_CHOICES whose grid fits GRID_BUDGET_MPX, with 60 m stepping
     down to STEP_BELOW_60M_M outside STATIC_60M_EXTENT; explicit overrides but is

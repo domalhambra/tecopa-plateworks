@@ -466,6 +466,6 @@ def test_the_final_path_does_not_use_the_cache():
     """A final renders at 300 dpi -- a different key, so it could never hit -- and a
     39 MP entry would evict everything the proof loop depends on."""
     import inspect
-    from app import main as main_mod
-    src = inspect.getsource(main_mod._render_to_blob)
+    from app import delivery
+    src = inspect.getsource(delivery.final)
     assert "base_cache" not in src

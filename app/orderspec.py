@@ -35,7 +35,7 @@ import numpy as np
 
 from app import geo, provenance
 from app.credit import credit_text
-from app.order import Order, OrderError
+from app.order import Order, OrderError, OrderState
 from app.panels import PANEL_LONG_IN, PANEL_SHORT_IN
 from app.regionbuild import slugify
 from app.serialize import spec_from_json, spec_to_json
@@ -161,7 +161,7 @@ def sheet_in_to_ground(spec, x_in, y_in) -> tuple:
     return float(x), float(y)
 
 
-def effective_photos(state: dict) -> list:
+def effective_photos(state: OrderState) -> list:
     """state.json's photos with the studio's edits (manual.photos, keyed by file name)
     over them, field by field: spot (its source becomes "manual"), box, crop, caption and
     dropped. The box, crop and source are then bounded as a manifest's are
@@ -200,12 +200,12 @@ def effective_photos(state: dict) -> list:
     return out
 
 
-def photo_layout(state: dict) -> str:
+def photo_layout(state: OrderState) -> str:
     v = state.get("photo_layout")
     return v if v in PHOTO_LAYOUTS else "open"
 
 
-def photo_band_side(state: dict) -> str:
+def photo_band_side(state: OrderState) -> str:
     """The band's end: Dom's choice in the studio (manual.band_side) first, then the side
     Prepare wrote (order.toml's), then "top"."""
     v = (state.get("manual") or {}).get("band_side")
@@ -215,7 +215,7 @@ def photo_band_side(state: dict) -> str:
     return v if v in PHOTO_BAND_SIDES else "top"
 
 
-def photo_hotspots(order: Order, state: dict) -> list:
+def photo_hotspots(order: Order, state: OrderState) -> list:
     """One hotspot per placed photo that is not dropped and has a work JPEG, in file-name
     order: {"x", "y", "weight": 1, "label": caption, "photo": the work JPEG's absolute
     path, "box", "crop", "source"}. The photo is always the order folder's own copy, never
@@ -235,7 +235,7 @@ def photo_hotspots(order: Order, state: dict) -> list:
     return out
 
 
-def _photo_fields(order: Order, state: dict) -> dict | None:
+def _photo_fields(order: Order, state: OrderState) -> dict | None:
     """The spec fields an order's photos own, or None for an order with no photos (its
     spec is then the one it always was)."""
     if not state.get("photos"):
@@ -273,7 +273,7 @@ def _without_order_photos(spec: CompositionSpec) -> CompositionSpec:
     return dataclasses.replace(spec, hotspots=plain, photo_layout="open", crop=tuple(crop))
 
 
-def plate_dir(state: dict) -> str:
+def plate_dir(state: OrderState) -> str:
     """The folder of the plate that Prepare chose, from state.json."""
     plate = state.get("plate")
     try:
@@ -285,13 +285,13 @@ def plate_dir(state: dict) -> str:
     return path
 
 
-def _region_config(state: dict) -> tuple:
+def _region_config(state: OrderState) -> tuple:
     path = plate_dir(state)
     with open(os.path.join(path, "region.json")) as f:
         return path, json.load(f)
 
 
-def default_spec(order: Order, state: dict) -> CompositionSpec:
+def default_spec(order: Order, state: OrderState) -> CompositionSpec:
     """The spec of the order as Prepare framed it, built as orderpreview.render_maps
     builds one for a size."""
     from app.orderpreview import load_tracks_m
@@ -313,7 +313,7 @@ def default_spec(order: Order, state: dict) -> CompositionSpec:
     return provenance.bound_photo_keys(spec)
 
 
-def order_spec(order: Order, state: dict) -> CompositionSpec:
+def order_spec(order: Order, state: OrderState) -> CompositionSpec:
     """The spec to paint: the saved one if the studio saved one, else the default.
     Its region_id and native_resolution_m follow the plate on disk now, so a plate
     Prepare rebuilt after the save is the plate that is painted. A saved spec in another
@@ -355,7 +355,7 @@ def _size_words(w, h, panels, gap) -> str:
     return f"{w:g} x {h:g} in, {panels} panel(s), {gap:g} in gap"
 
 
-def matches_order(spec: CompositionSpec, state: dict) -> str | None:
+def matches_order(spec: CompositionSpec, state: OrderState) -> str | None:
     """None when `spec` is the print Prepare framed: the print size, panel count and gap
     in state.json. Else the difference in words. A state.json from before sets has no
     panels or gap: it is a single sheet. Save to order and Finish both ask this."""

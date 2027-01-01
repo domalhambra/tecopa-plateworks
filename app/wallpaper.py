@@ -18,10 +18,12 @@ from GET /api/wallpapers/presets and never hardcodes device sizes. A device
 the table doesn't carry renders through custom_preset() (the escape hatch:
 the table goes stale a little every device cycle; the engine doesn't)."""
 from __future__ import annotations
-import math
+
 from dataclasses import dataclass, replace
+from typing import Any
+
 from app.geo import refit_crop_aspect
-from app.spec import CompositionSpec
+from app.spec import CompositionSpec, SpecError, finite_number
 
 # Auto-placed geography labels stay out of the top of a phone/tablet sheet: the OS
 # draws the lock-screen clock there. User-placed markers/photos are left alone.
@@ -54,14 +56,14 @@ class Preset:
     def aspect(self) -> float:
         return self.px_w / self.px_h
 
-    def meta(self) -> dict:
+    def meta(self) -> dict[str, Any]:
         """What /api/wallpapers/presets serves the wizard."""
         return {"id": self.id, "name": self.name, "px": [self.px_w, self.px_h],
                 "ppi": self.ppi, "device_class": self.device_class,
                 "top_clear_frac": self.top_clear_frac,
                 "bottom_clear_frac": self.bottom_clear_frac}
 
-    def spec_fields(self) -> dict:
+    def spec_fields(self) -> dict[str, Any]:
         """THE definition of 'a wallpaper of this device' as CompositionSpec fields --
         the sheet derived from the glass (px / ppi), the device's ppi as the final
         resolution, and clean furniture (no keyline, compass or cartouche). Both
@@ -119,28 +121,40 @@ PRESETS = {p.id: p for p in (
 CUSTOM_PX_BOUNDS = (240, 10240)
 
 
-def custom_preset(px_w, px_h, ppi) -> Preset:
+def custom_preset(px_w: int, px_h: int, ppi: float) -> Preset:
     """A one-off device the table doesn't carry: the same Preset contract under the
     id "custom", so a spec built from it is indistinguishable from a table device's
     (exact native pixels, physical styles at the glass's ppi, clean furniture). The
     table stays the convenience path; this is the escape hatch that keeps the
-    exact-native-pixels promise from decaying with every device cycle. Raises
-    ValueError with the operator-facing sentence; the caller maps it to a 422.
+    exact-native-pixels promise from decaying with every device cycle. Raises SpecError.
     No clock/home-indicator bands: the operator naming a bespoke screen frames the
     whole glass (the bands are a table-preset nicety, not a spec requirement)."""
     lo, hi = CUSTOM_PX_BOUNDS
-    if not (isinstance(px_w, int) and isinstance(px_h, int)
-            and lo <= px_w <= hi and lo <= px_h <= hi):
-        raise ValueError(f"custom device pixels must be whole numbers "
-                         f"between {lo} and {hi}")
-    if not (isinstance(ppi, (int, float)) and not isinstance(ppi, bool)
-            and math.isfinite(ppi) and ppi > 0):
-        raise ValueError("custom_ppi must be a positive number")
+    if not (lo <= px_w <= hi and lo <= px_h <= hi):
+        raise SpecError(f"custom device pixels must be whole numbers "
+                        f"between {lo} and {hi}")
+    if not (finite_number(ppi) and ppi > 0):
+        raise SpecError("custom_ppi must be a positive number")
     return Preset("custom", f"Custom {px_w}×{px_h}", px_w, px_h, float(ppi), "custom")
 
 
+def find(preset_id: str, px_w: int = 0, px_h: int = 0, ppi: float = 0.0) -> Preset:
+    """The preset of that name, or a custom device when the name is "custom" and the three
+    measures are given: only the proof form has those."""
+    name = preset_id.strip()
+    if name == "custom":
+        if not (px_w and px_h and ppi):
+            raise SpecError("a custom device needs custom_px_w, custom_px_h "
+                            "and custom_ppi (set them on the Frame step)")
+        return custom_preset(px_w, px_h, ppi)
+    if name not in PRESETS:
+        raise SpecError(f"unknown wallpaper preset {preset_id!r}; "
+                        f"see GET /api/wallpapers/presets")
+    return PRESETS[name]
+
+
 def spec_for_preset(spec: CompositionSpec, preset: Preset,
-                    region_bounds) -> CompositionSpec:
+                    region_bounds: tuple[float, ...]) -> CompositionSpec:
     """Re-target a composed spec at a device: same tracks, hotspots, style values and
     seed -- the picture decisions -- with the crop re-fit to the device's aspect
     (center-preserving, region-clamped, grown to the zoom-cap floor) and the sheet

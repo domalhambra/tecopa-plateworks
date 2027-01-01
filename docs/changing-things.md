@@ -69,7 +69,7 @@ pull pairs a new `region.json` with the old local DEM. This recurs.
 1. After any pull that touched `regions/`, run `.venv/bin/python scripts/verify_regions.py`.
    It prints a geometry row per plate. Run it inside `.venv`: without the render stack the
    geometry row degrades to `skip`. `ORPHAN` is the one verdict that needs this repair. Until then every render verb answers 503 with the drift named
-   (`_ready_or_503` in `app/main.py`, no override), and the asset farm skips the plate.
+   (`ready` in `app/regions.py`, no override), and the asset farm skips the plate.
 2. In `.venv-prep`, call `region_prep.build_dem_cog` with a plan from
    `region_prep.plan_build`. Do not call `region_prep.main`: it refetches NHD and NLCD
    too, and upstream drift turns a restoration into a new plate version.
@@ -708,7 +708,7 @@ resolution." There is no fitted-copy fallback. When the manifest passes the budg
 with no photo in it, Finish prints anyway: see step 15 of Run an order.
 
 Every other file that carries a record with photos holds it to the same budget, with the
-same code (`_final_with_record` in `app/main.py`): the studio's own final (`/api/final`,
+same code (`with_record` in `app/delivery.py`): the studio's own final (`/api/final`,
 `/api/final/submit`), the time-lapse APNG (`/api/timelapse/submit`, `format=apng`, with
 its `animation` block counted in) and each device file of a wallpaper bundle
 (`/api/wallpapers/submit`). When the plain embedding does not fit, or does not read back,
@@ -774,13 +774,14 @@ they disagree.
    units, never pixels.
 2. `app/serialize.py` emits every field. `spec_from_json` drops unknown fields and
    defaults missing ones. Keep that read tolerance.
-3. `app/static/controls.js`: one `CONTROLS` entry. `tests/test_static_registry.py`
+3. `app/compose.py`: one line in `ProofForm`, under the field's own name.
+4. `app/static/controls.js`: one `CONTROLS` entry. `tests/test_static_registry.py`
    checks the registry and the HTML as text.
-4. `tests/test_spec.py` for the bound. The seven `manifest_*_v1.json` fixtures under
+5. `tests/test_spec.py` for the bound. The seven `manifest_*_v1.json` fixtures under
    `tests/fixtures/` must still load. `tests/test_provenance.py` reads three of them.
    `tests/test_editions.py`, `tests/test_timelapse.py` and
    `tests/test_wallpaper_api.py` read the rest.
-5. A knob that reaches the terrain must miss `cachekeys.ground`. A furniture knob
+6. A knob that reaches the terrain must miss `cachekeys.ground`. A furniture knob
    must hit it. `tests/test_base_cache.py` and `tests/test_ink_cache.py` judge that.
    `photo_layout` and `photo_band_side` change the overlay only, so both sit in
    `OFF_THE_ROUTE` in `app/cachekeys.py`, which both keys leave out. `tests/test_photo_spec.py` judges
@@ -816,8 +817,8 @@ gap strips included, and the cut drops the gap strips.
    out of a seam band. A photo box and a marker label stay in the panel that holds
    their anchor. A marker label goes left of its marker when it does not fit on the right.
 5. The routes: `app/main.py`. `/api/proof` takes `panels` and `panel_gap`, and paints
-   each gap strip in the wall tone. A final and a reprint go through `_encode_delivery`:
-   one file for each panel, in a zip. `_refuse_set` answers 422 for a set on
+   each gap strip in the wall tone. A final and a reprint go through `delivery.package`:
+   one file for each panel, in a zip. `delivery.refuse_set` answers 422 for a set on
    `/api/timelapse/submit` (the film) and `/api/wallpapers/submit` (the wallpaper
    bundle), and for a reprint of a film file that claims a set.
 6. The zip: `<stem>_panels.zip` holds PNG panels and `<stem>_panels_pdf.zip` holds PDF

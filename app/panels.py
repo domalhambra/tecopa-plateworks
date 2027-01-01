@@ -5,7 +5,7 @@ A set is one sheet in the spec (its hung size, gaps included), painted once and 
 cut. Every caller that needs a seam asks this module: the cut, the proof's wall tone,
 the label keep-out, the furniture and the studio's restore. It imports nothing from
 `app`, so `app.spec` can use it in validate()."""
-from PIL import ImageDraw
+from PIL import Image, ImageDraw
 
 PANEL_SHORT_IN = 17.0          # the roll's width
 PANEL_LONG_IN = 22.0
@@ -89,7 +89,7 @@ def cut(img, spec, dpi) -> list:
     return [img.crop(r) for r in panel_rects_px(spec, dpi)]
 
 
-def paint_gaps(img, spec, dpi, tone=WALL_TONE):
+def paint_gaps(img: Image.Image, spec, dpi, tone=WALL_TONE) -> Image.Image:
     """A copy of the sheet with each gap strip in the wall tone, so a proof shows the
     set as it hangs. A single sheet and a cut set come back unchanged."""
     gaps = gap_rects_px(spec, dpi) if is_set(spec) else []

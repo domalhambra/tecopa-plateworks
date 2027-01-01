@@ -1,71 +1,97 @@
 # app/main.py
-import io, json, math, os, re, time, zipfile
-import dataclasses
+"""The engine's HTTP face. A route reads a request, calls the module that does the work, and
+answers. An error the engine raises becomes a status in one place, the table _STATUS."""
+from __future__ import annotations
+
 import hashlib
+import inspect
+import io
+import json
 import logging
+import math
+import os
+import re
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, List, Optional
-from PIL import Image
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from typing import Annotated, Any, Literal
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 from pydantic import BaseModel
-from app.geo import (crs_to_overview_px, crop_px_to_crs_window,
-                     overview_px_to_crs, starter_crop)
-from app import upload as upload_mod
-from app.spec import (CompositionSpec, SpecError, FINAL_DPI, year_span)
-# the cartouche's data-credit line; an order's default spec (app/orderspec.py) takes it
-# from the same module, which never imports this one
-from app.credit import CREDIT_DATASETS, credit_line  # noqa: F401
-from app import session, render, regions, blobs, jobs, logconfig, provenance, wallpaper, timelapse, solar, terrain
-from app import basecache, debug, icc, reopen
+
+import region_prep
+from app import (
+    basecache,
+    blobs,
+    compose,
+    debug,
+    delivery,
+    film,
+    jobs,
+    logconfig,
+    orderspec,
+    orderstudio,
+    provenance,
+    regionbuild,
+    regions,
+    render,
+    reopen,
+    session,
+    solar,
+    terrain,
+    timelapse,
+    wallpaper,
+)
+from app import order as order_mod
 from app import panels as panel_geo
-from app import regionbuild
-from app import order as order_mod, orderspec, orderstudio
+from app import upload as track_upload
+from app.geo import crs_to_overview_px, overview_px_to_crs, starter_crop
+from app.spec import FINAL_DPI, CompositionSpec, SpecError
 
 logconfig.setup_logging()
 log = logging.getLogger("tecopa.api")
 
-# The registry replaces the old single hardcoded region: every regions/<id> built
-# by region_prep.py is now selectable. Discovered once at import. The root is
-# env-overridable (TECOPA_REGIONS) so a deploy or the test harness can point
-# the app at a different region tree without editing code.
+type Answer = dict[str, Any]
+type Files = Annotated[list[UploadFile], File()]
+type OneFile = Annotated[UploadFile, File()]
+type Text = Annotated[str, Form()]
+type Flag = Annotated[bool, Form()]
+type Whole = Annotated[int, Form()]
+type Number = Annotated[float, Form()]
+
+# ---- settings ----
+
 REGIONS_ROOT = os.environ.get("TECOPA_REGIONS", "regions")
 REGIONS = regions.discover(REGIONS_ROOT)
+UPLOADS_DIR = os.environ.get("TECOPA_UPLOADS", "uploads")
+PREP_PYTHON = os.environ.get("TECOPA_PREP_PYTHON", ".venv-prep/bin/python")
+PREP_SCRIPT = os.environ.get("TECOPA_PREP_SCRIPT", "region_prep.py")
+LABELS_SCRIPT = os.environ.get("TECOPA_LABELS_SCRIPT", "scripts/build_labels.py")
 
-# PROOF_DPI / FINAL_DPI describe the PRINT path (FINAL_DPI lives on app.spec -- one
-# source of truth). A wallpaper's final dpi is its screen's ppi (spec.final_dpi());
-# its proof keeps the same preview ratio: final_dpi * PROOF_DPI / FINAL_DPI.
-PROOF_DPI = 96    # cheap mid-fidelity preview
+PROOF_DPI = 96
+REFINE_MAX_PIXELS = 40_000_000      # a few seconds of painting
+REFINE_DPI_CAP = 200                # a print on a screen gains nothing past this
 
-def _proof_dpi(spec):
-    return spec.final_dpi() * PROOF_DPI / FINAL_DPI    # 96 for a print, ppi*0.32 for a wallpaper
-
-# Progressive proof: the sync /api/proof draft stays instant at PROOF_DPI; a refine
-# pass then re-rasterizes the SAME stamped spec at the highest dpi whose canvas stays
-# under REFINE_MAX_PIXELS (a few-seconds-class render), never above the final's dpi.
-# The refine runs on its own queue so it is never stuck behind a multi-minute final.
-REFINE_MAX_PIXELS = 40_000_000
-# Prints stop at 200 dpi: past that a screen preview gains nothing while pixels
-# quadruple. A wallpaper's final is already screen-sized (a 6K display is ~20 MP),
-# so it refines straight to native device ppi -- the cap would only blur it.
-REFINE_DPI_CAP = 200
-
-def _refine_dpi(spec):
-    area_in = ((spec.print_w_in + 2 * spec.bleed_in)
-               * (spec.print_h_in + 2 * spec.bleed_in))
-    cap = REFINE_DPI_CAP if spec.output_kind == "print" else spec.final_dpi()
-    return min(cap, (REFINE_MAX_PIXELS / area_in) ** 0.5, spec.final_dpi())
+TRACK_FILE_MAX_BYTES = 64 * 1024 * 1024
+TRACK_BATCH_MAX_BYTES = 256 * 1024 * 1024
+PHOTO_MAX_BYTES = 20 * 1024 * 1024
+PHOTO_MAX_PIXELS = 64_000_000       # a small file can declare an enormous picture
+Image.MAX_IMAGE_PIXELS = 200_000_000
+VALID_ICONS = {"", "dot", "peak", "camp", "water", "flag", "camera", "star"}
 
 # How long finals, job records and uploaded photos are kept. 0 keeps them for good.
-TTL_SECONDS = float(os.environ.get("TECOPA_TTL_SECONDS", 86400))
+TTL_SECONDS = float(os.environ.get("TECOPA_TTL_SECONDS", "86400"))
 BLOBS = blobs.LocalBlobs(os.environ.get("TECOPA_BLOBS", "blobs"), ttl_seconds=TTL_SECONDS)
 
 # Three queues, so a build of several minutes never holds up a final, and a final never
 # holds up the proof on screen. One final at a time: each peaks near 5 GB.
 QUEUE: jobs.ThreadJobQueue[str] = jobs.ThreadJobQueue(
-    TTL_SECONDS, int(os.environ.get("TECOPA_RENDER_CONCURRENCY", 1)))
-BUILD_QUEUE: jobs.ThreadJobQueue[dict[str, Any]] = jobs.ThreadJobQueue(TTL_SECONDS)
+    TTL_SECONDS, int(os.environ.get("TECOPA_RENDER_CONCURRENCY", "1")))
+BUILD_QUEUE: jobs.ThreadJobQueue[Answer] = jobs.ThreadJobQueue(TTL_SECONDS)
 PROOF_QUEUE: jobs.ThreadJobQueue[str] = jobs.ThreadJobQueue(TTL_SECONDS)
 
 
@@ -77,1417 +103,736 @@ def _cache(variable: str, default_mb: int) -> basecache.BaseCache:
 # at another dpi and never hits them. 0 MB turns one off.
 BASE_CACHE = _cache("TECOPA_BASE_CACHE_MB", basecache.DEFAULT_MB)
 INK_CACHE = _cache("TECOPA_INK_CACHE_MB", basecache.INK_DEFAULT_MB)
-PREP_PYTHON = os.environ.get("TECOPA_PREP_PYTHON", ".venv-prep/bin/python")
-PREP_SCRIPT = os.environ.get("TECOPA_PREP_SCRIPT", "region_prep.py")
-LABELS_SCRIPT = os.environ.get("TECOPA_LABELS_SCRIPT", "scripts/build_labels.py")
-
-# Time-lapse ceiling: total painted pixels across all frames (frames x w x h). A film
-# is many frames, so it needs its own guard above the still-render 120 MP ceiling --
-# a 40-frame 4K film is ~330 MP, a 120-frame one ~1 GP. Refuse past this before enqueue
-# with an honest fix ("fewer frames or a smaller target"), never OOM the worker.
-MAX_ANIMATION_PIXELS = 600_000_000
-# a film is watched, not printed -> default to screen-fidelity frames; a print-dpi film
-# is allowed up to the ceiling for whoever wants one.
-TIMELAPSE_DEFAULT_DPI = PROOF_DPI
-
-# No /docs, /redoc, or /openapi.json: FastAPI's default doc pages pull Swagger UI and
-# ReDoc from cdn.jsdelivr.net and a font from fonts.googleapis.com. The privacy page
-# promises the studio goes online only to build a plate, and nothing in the studio or
-# the tests reads the schema, so the pages go rather than the promise.
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-
-# The engine's start time, for the debug routes. They are included at the end of
-# this file, after the route functions that /api/debug/forms names.
 STARTED = time.time()
 
-# The deliverable isn't only a print: a PDF suits "an image someone saves for
-# themselves" and is what a print shop asks for anyway (V1-10). Both encode the
-# same rasterized spec; PDF embeds the page size via `resolution`.
-FINAL_FORMATS = {"png": ("PNG", "image/png"), "pdf": ("PDF", "application/pdf")}
-
-# sRGB ICC profile for the final PNG so a print lab / color-managed viewer reads our
-# colors as intended instead of guessing (V1-10 print-correctness). Pillow bundles
-# littlecms; fall back to no profile rather than fail the render if it's absent.
-try:
-    SRGB_PROFILE = icc.srgb_profile()
-except Exception:                                          # pragma: no cover
-    SRGB_PROFILE = None
-
-def _encode_final(img, fmt: str, manifest=None, dpi: float = FINAL_DPI) -> bytes:
-    pil_fmt, _ = FINAL_FORMATS[fmt]
-    buf = io.BytesIO()
-    if fmt == "pdf":
-        # resolution -> true page size (300 dpi). Pillow embeds RGB PDF pages as JPEG;
-        # the libjpeg defaults (quality 75, 4:2:0 chroma subsampling) fringe exactly
-        # our crisp features -- a saturated gold line on desaturated paper -- so pass
-        # print-grade encoder params through (they reach the embedded JPEG encoder).
-        # (Pillow cannot embed a PDF output intent; the PNG carries the sRGB profile
-        # AND the reprint manifest -- so self-describing posters are PNG-only.)
-        img.save(buf, pil_fmt, resolution=FINAL_DPI, quality=95, subsampling=0)
-    else:
-        kw = {"dpi": (dpi, dpi)}   # a print shop (or a wallpaper's ppi) reads true size
-        if SRGB_PROFILE:
-            kw["icc_profile"] = SRGB_PROFILE
-        if manifest is not None:
-            # the provenance manifest, one compressed zTXt chunk -- the file becomes
-            # stateless-reprintable (POST /api/reprint). Embedded at encode time so we
-            # never re-encode the PNG (self-describing posters).
-            kw["pnginfo"] = provenance.manifest_pnginfo(manifest)
-        img.save(buf, pil_fmt, **kw)
-    return buf.getvalue()
-
-ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)     # every member has the same date: same bytes each time
+# No /docs, /redoc or /openapi.json: those pages load scripts and a font from the web, and
+# the privacy page promises that the studio goes online only to build a plate.
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
-def _panel_manifest(manifest, index, count):
-    """One panel's manifest: the set's own, plus which panel this file is. Any one
-    panel can then reprint the whole set."""
-    if manifest is None:
-        return None
-    return {**manifest, "panel": {"index": index, "of": count}}
+# ---- errors ----
+
+_STATUS: dict[type[Exception], int] = {
+    SpecError: 422, orderstudio.PhotoChangeError: 422, regions.PlateNotReadyError: 503,
+    order_mod.OrderError: 409, orderstudio.PhotoNotFound: 404,
+}
 
 
-def _delivery_name(spec, fmt: str) -> str:
-    """The download name of a final: the file, or for a set the zip of its panels.
-    The name is also the blob key, and a set is a zip in both formats. So a format
-    other than PNG is in the name: a PDF final does not replace the PNG one of the
-    same session, and each job's result link keeps its own file."""
-    if panel_geo.is_set(spec):
-        return download_name(spec, "_panels" if fmt == "png" else f"_panels_{fmt}", "zip")
-    return download_name(spec, fmt=fmt)
+def _answers(status: int) -> Callable[[Request, Exception], Awaitable[Response]]:
+    async def answer(request: Request, error: Exception) -> Response:
+        log.info("event=refused path=%s status=%d reason=%s", request.url.path, status, error)
+        return JSONResponse({"detail": str(error)}, status_code=status)
+    return answer
 
 
-def _delivery_media(spec, fmt: str) -> str:
-    return MEDIA_TYPES[os.path.splitext(_delivery_name(spec, fmt))[1]]
+for _error, _status in _STATUS.items():
+    app.add_exception_handler(_error, _answers(_status))
 
 
-def _encode_delivery(img, spec, fmt: str, manifest, dpi) -> bytes:
-    """The bytes a final delivers. A single sheet is one file. A set is painted as
-    one sheet, cut, and zipped: one file for each panel, stored, with fixed dates."""
-    if not panel_geo.is_set(spec):
-        return _encode_final(img, fmt, manifest, dpi=dpi)
-    parts = panel_geo.cut(img, spec, dpi)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
-        for k, part in enumerate(parts, 1):
-            info = zipfile.ZipInfo(download_name(spec, f"_{k}of{len(parts)}", fmt),
-                                   date_time=ZIP_EPOCH)
-            info.create_system = 3
-            info.external_attr = 0o644 << 16
-            z.writestr(info, _encode_final(part, fmt, _panel_manifest(manifest, k, len(parts)),
-                                           dpi=dpi))
-    return buf.getvalue()
-
-def _require_format(fmt: str, spec=None) -> str:
-    fmt = (fmt or "png").lower()
-    if fmt not in FINAL_FORMATS:
-        raise HTTPException(422, f"format must be one of {sorted(FINAL_FORMATS)}")
-    if spec is not None and spec.output_kind == "wallpaper" and fmt != "png":
-        # a wallpaper is a screen deliverable: PDF is the print-shop path, and it
-        # can't carry the reprint manifest anyway -- refuse honestly, never coerce.
-        raise HTTPException(422, "wallpapers are PNG-only — PDF is a print deliverable")
-    return fmt
-
-def _refuse_set(spec, what: str):
-    """A set is a print of two or three panels. It has no film and no wallpaper."""
-    if panel_geo.is_set(spec):
-        raise HTTPException(422, f"A set of panels has no {what}. Choose one sheet first.")
-
-def _embed_photos(spec, dpi):
-    """Canonicalize a spec's hotspot photos to embedded JPEG bytes at the render box for
-    `dpi` (photo_box_in * dpi, matching app/photopaint.py), returning a copy. Feeding
-    the SAME embedded spec to the render and the manifest makes the deliverable and its
-    reprint pixel-identical, and frees the reprint from the uploads dir -- the photo now
-    lives inside the file ("the file is the whole record")."""
-    box_px = max(24, round(spec.photo_box_in * dpi))
-    return provenance.build_final_spec(spec, box_px)
-
-def _record_refusals(what: str):
-    """The three 422 messages of a record that cannot be made, for the file named `what`
-    (a "final", a "film", a "wallpaper bundle")."""
-    return (
-        "This poster's tracks alone fill its 1 MB record, so its photos cannot ride in it: "
-        f"make the {what} as a share copy (no record), or without the photos.",
-        "This poster's record cannot hold its photos within its 1 MB limit: remove some "
-        f"photos, proof again, then make the {what}.",
-        "This poster's record would not reopen with plain PIL, so the "
-        f"{what} was not made: remove some photos, proof again, then make it.")
-
-
-def _final_with_record(spec, dpi, sources, embed_spec, lineage, region_pack, fmt="png",
-                       animation=None, what="final"):
-    """(final spec, manifest) for a file that carries a record: a studio final, a
-    time-lapse APNG (`animation` is its pacing block) or a wallpaper-bundle device. The
-    spec has its photos embedded (_embed_photos); the manifest is None for a share copy.
-    A file whose photos ride in its record keeps the WHOLE manifest within the record
-    budget, with the same code as an order's record (provenance.build_record_manifest):
-    when the plain embedding does not fit, or would not read back, each photo gets its
-    share of the budget, and the render paints those very photos, so the file and its
-    reprint stay identical. A file with no photo, and a share copy, are made as they
-    always were. Raises 422 (worded for `what`) when the tracks alone fill the record
-    (dropping photos cannot help), when a photo cannot fit its share, or when the record
-    would still not read back: never an unreadable PNG. A PDF carries no manifest
-    (_encode_final), so it has no record to budget: its photos stay at full size, as
-    for a share copy."""
-    tracks_fill, too_big, not_reopen = _record_refusals(what)
-    final = _embed_photos(spec, dpi)
-    if fmt == "pdf":
-        return final, None
-    manifest = _final_manifest(final, sources, embed_spec, lineage, region_pack=region_pack,
-                               animation=animation)
-    if manifest is None or not any(isinstance(h, dict) and h.get("photo")
-                                   for h in final.hotspots or []):
-        return final, manifest
-
-    def readable(m):
-        if panel_geo.is_set(final):          # each panel's manifest names its panel
-            m = _panel_manifest(m, final.panels, final.panels)
-        return provenance.manifest_fits(m) and provenance.manifest_reads_back(m)
-
-    if readable(manifest):
-        return final, manifest
-    if (provenance.base_manifest_bytes(spec, region_pack, sources, lineage, animation)
-            > provenance.MAX_RECORD_MANIFEST_BYTES):
-        raise HTTPException(422, tracks_fill)
+@contextmanager
+def _reading(what: str) -> Iterator[None]:
+    """A hand-edited order file can be wrong in any way: say so, and what to do."""
     try:
-        final, manifest, _ = provenance.build_record_manifest(
-            spec, max(24, round(spec.photo_box_in * dpi)), region_pack=region_pack,
-            sources=sources, lineage=lineage, animation=animation)
-    except provenance.RecordBudgetError:
-        raise HTTPException(422, too_big)
-    if not readable(manifest):
-        raise HTTPException(422, not_reopen)
-    return final, manifest
-
-def _render_to_blob(spec, region_dir, key, fmt="png", manifest=None):
-    """The render worker: rasterize the stamped spec at ITS final resolution (print
-    dpi, or the device's ppi for a wallpaper) and store the encoded output. Runs on a
-    queue thread, so it touches only its arguments."""
-    dpi = spec.final_dpi()
-    img = render.rasterize(spec, dpi=dpi, region_dir=region_dir, watermark=False)
-    BLOBS.put(key, _encode_delivery(img, spec, fmt, manifest, dpi))
-    return key                                         # job result = the blob key
-
-def _render_timelapse_to_blob(spec, region_dir, key, dpi, pacing, sources, embed_spec,
-                              lineage=None, region_pack=None, fmt="apng",
-                              light_motion="none", track_times=None, anchor=None,
-                              default_image=False):
-    """The time-lapse worker: paint the base once and stream the day-ordered journey
-    prefixes into one film. `fmt` picks the container: "apng" (archival -- the manifest
-    with the `animation` block rides the file, so it re-renders from itself) or a share
-    twin, "webp" (ICC, no manifest) / "mp4" (neither). The twins carry nothing by
-    construction: their branches never touch build_manifest / manifest_pnginfo at all.
-
-    light_motion (Journey Light, v1.9): "none" is the archival journey-reveal film above;
-    "diurnal"/"seasonal"/"auto" render the moving-sun Journey Light film (share twins only,
-    gated at submit), where the base is REPAINTED per frame as the sun travels with the
-    hike. Runs on a queue thread, touching only its arguments."""
-    # honor the pacing max_frames that the ceiling was CHECKED against (same spec, same
-    # max_frames): render_frames' default plan is DEFAULT_MAX_FRAMES, so omitting the
-    # plan here would render more frames than the ceiling validated -> a bypass/OOM.
-    spec = _embed_photos(spec, dpi)              # photos ride the film, not the uploads dir
-    if light_motion != "none":
-        frames = timelapse.journey_light_frames(
-            spec, track_times, anchor, dpi=dpi, region_dir=region_dir,
-            motion=light_motion, n_frames=pacing["max_frames"])
-    else:
-        plan = timelapse.frame_plan(spec, pacing["max_frames"])
-        frames = timelapse.render_frames(spec, dpi=dpi, region_dir=region_dir, plan=plan)
-    pace = dict(step_ms=pacing["step_ms"], hold_ms=pacing["hold_ms"],
-                leader_ms=pacing["leader_ms"])
-    if fmt == "webp":
-        BLOBS.put(key, timelapse.encode_webp(frames, icc_profile=SRGB_PROFILE, **pace))
-        return key
-    if fmt == "mp4":
-        BLOBS.put(key, timelapse.encode_mp4(frames, **pace))
-        return key
-    manifest = None
-    if embed_spec:
-        # default_image rides the block so the file re-encodes ITSELF faithfully:
-        # a reprint reads the flag back and takes the same encoder branch.
-        anim = timelapse.animation_meta(dpi=dpi, default_image=default_image, **pacing)
-        manifest = provenance.build_manifest(spec, sources, lineage, animation=anim,
-                                             region_pack=region_pack)
-    BLOBS.put(key, timelapse.encode_apng(
-        frames, manifest=manifest, icc_profile=SRGB_PROFILE,
-        default_image=default_image, **pace))
-    return key                                         # job result = the blob key
+        yield
+    except (order_mod.OrderError, orderstudio.PhotoChangeError):
+        raise
+    except (TypeError, ValueError, KeyError, AttributeError) as e:
+        raise order_mod.OrderError(f"{what} cannot be read ({type(e).__name__}: {e}). "
+                                   f"Run Prepare, then open the order again.") from e
 
 
-def _render_bundle_to_blob(items, region_dir, key, cfg, sources, embed_spec, lineage=None,
-                           region_pack=None):
-    """The wallpaper-bundle worker: rasterize each per-device spec at its own ppi and
-    store one zip. PNGs are already compressed, so the zip only containers them.
-    Region assets (cfg/hydro/labels) are loaded ONCE and shared across the loop --
-    only the DEM window read legitimately differs per device. Manifests are built
-    here, per item, so N near-identical track copies never sit pinned in the queue.
-    A device whose re-fit crop trips a render-time guard (off-DEM: the refit is never
-    proofed) is skipped and named in SKIPPED.txt -- one bad device must not void the
-    zip. All devices failing = a real error."""
-    import zipfile
-    hydro = terrain.read_asset(region_dir, "hydro.json")
-    labels = (terrain.read_asset(region_dir, "labels.json")
-              if any(spec.labels for spec, _ in items) else None)
-    buf = io.BytesIO()
-    skipped = []
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
-        for spec, arcname in items:
-            dpi = spec.final_dpi()
-            spec = _embed_photos(spec, dpi)      # photos ride each device file, per its ppi
-            try:
-                img = render.rasterize(spec, dpi=dpi, region_dir=region_dir,
-                                       watermark=False, hydro=hydro, cfg=cfg,
-                                       labels=labels)
-            except SpecError as e:
-                skipped.append(f"{arcname}: {e}")
-                continue
-            z.writestr(arcname,
-                       _encode_final(img, "png",
-                                     _final_manifest(spec, sources, embed_spec, lineage,
-                                                     region_pack),
-                                     dpi=dpi))
-        if skipped:
-            z.writestr("SKIPPED.txt",
-                       "These devices could not be rendered for this region:\n"
-                       + "\n".join(skipped) + "\n")
-    if len(skipped) == len(items):
-        raise RuntimeError("no requested device could be rendered: "
-                           + "; ".join(skipped))
-    BLOBS.put(key, buf.getvalue())
-    return key                                         # job result = the blob key
+# ---- what most routes need first ----
 
-def _not_ready_detail(report: dict) -> str:
-    """One humanized sentence per Region.readiness() failure. The prefix is a contract
-    the studio's truth line and the tests both read; keep it."""
-    rid = report.get("id", "?")
-    fix = " Run scripts/verify_regions.py, then Repair an orphaned DEM in docs/changing-things.md."
-    if not report.get("dem_present"):
-        return f"Plate {rid} can't render: its DEM is missing on this machine.{fix}"
-    if report.get("error"):
-        return (f"Plate {rid} can't render: its DEM could not be opened "
-                f"({report['error']}).{fix}")
-    if not report.get("crs_match", True):
-        return (f"Plate {rid} can't render: the DEM on disk is in a different CRS than "
-                f"region.json, so it is not the DEM this plate was built with.{fix}")
-    return (f"Plate {rid} can't render: the DEM on disk drifts "
-            f"{report.get('bounds_drift_m', 0.0):.2f} m from region.json, so it is not "
-            f"the DEM this plate was built with.{fix}")
+def _session(session_id: str) -> session.NewSession:
+    try:
+        return session.get(session_id)
+    except KeyError:
+        raise HTTPException(404, "Unknown or expired session") from None
 
-def _ready_or_503(region):
-    """The DEM geometry gate. A plate is handed to a verb only when its DEM on disk
-    matches its region.json (Region.readiness(): present, bounds within 1.5 px, same
-    CRS). The failure this catches is the pull orphan (docs/changing-things.md,
-    Repair an orphaned DEM): a rebuilt plate ships region.json to main while the gitignored DEM stays
-    behind, and the old terrain paints under the new bounds with no error. /readyz has
-    reported it since v1; nothing refused on it until now. Deliberately no override --
-    unlike a rebuilt-plate hash mismatch, a misregistered DEM has no honest render.
-    Runs per request: readiness() reads one GeoTIFF header, milliseconds against a
-    proof, and a stat-keyed memo can come later if a profile ever shows it."""
-    rep = region.readiness()
-    if rep.get("ready"):
-        return region
-    log.warning("event=plate.not_ready region=%s report=%s", region.id, rep)
-    raise HTTPException(503, _not_ready_detail(rep))
 
-def _region_or_404(rid):
-    if rid not in REGIONS:
-        raise HTTPException(404, f"Unknown region {rid!r}")
-    return _ready_or_503(REGIONS[rid])
+def _region(region_id: str) -> regions.Region:
+    if region_id not in REGIONS:
+        raise HTTPException(404, f"Unknown region {region_id!r}")
+    return regions.ready(REGIONS[region_id])
 
+
+def _approved(session_id: str) -> tuple[CompositionSpec, regions.Region, delivery.Record]:
+    """The spec of the proof on screen, its plate, and what a file of it would record."""
+    st = _session(session_id)
+    spec = st.get("spec")
+    if spec is None:
+        raise HTTPException(400, "Approve a proof first")
+    region = _region(st["region_id"])
+    return spec, region, delivery.Record(st.get("sources", []), st.get("lineage", []),
+                                         provenance.region_pack_for(region.dir, spec))
+
+
+def _spot(st: session.NewSession, i: int) -> dict[str, Any]:
+    """Marker `i`, to change. An order's own photo is changed in the Order panel."""
+    spots = st["hotspots"]
+    if not 0 <= i < len(spots):
+        raise HTTPException(422, "marker index out of range")
+    if orderstudio.owns_photo(st.get("order_dir"), spots[i]):
+        raise HTTPException(409, "This marker is an order photo: edit it in the Order panel.")
+    return spots[i]
+
+
+def _keep_spots(session_id: str, st: session.NewSession) -> None:
+    """Save the markers. The proof no longer shows them, so it has to be made again."""
+    session.update(session_id, hotspots=st["hotspots"], spec=None)
+
+
+# ---- plates ----
 
 @app.get("/readyz")
-async def readyz():
-    """Readiness probe: every discovered region must have a present DEM whose bounds
-    and CRS match its region.json. 503 (with a per-region report) if any region can't
-    render -- so a deploy/health check catches a missing or bounds-drifted DEM up front
-    instead of a client hitting a 500 or a fabricated-terrain poster (V1-1/V1-2)."""
-    report = [r.readiness() for r in REGIONS.values()]
-    ok = bool(report) and all(e["ready"] for e in report)
-    return JSONResponse({"ready": ok, "regions": report},
-                        status_code=200 if ok else 503)
+async def readyz() -> Response:
+    """Whether every plate has the elevation file it was built with."""
+    report = [region.readiness() for region in REGIONS.values()]
+    ok = bool(report) and all(plate["ready"] for plate in report)
+    return JSONResponse({"ready": ok, "regions": report}, status_code=200 if ok else 503)
+
 
 @app.get("/api/regions")
-async def list_regions():
-    """The region-picker gallery: every built region, lightweight metadata only."""
-    return [r.meta() for r in REGIONS.values()]
-
-# Track-upload caps: bound raw GPX/KML bytes before parsing.
-TRACK_FILE_MAX_BYTES = 64 * 1024 * 1024
-TRACK_BATCH_MAX_BYTES = 256 * 1024 * 1024
+async def list_regions() -> list[Answer]:
+    return [region.meta() for region in REGIONS.values()]
 
 
-async def _read_track_uploads(files: List[UploadFile]) -> list[upload_mod.Payload]:
-    payloads: list[upload_mod.Payload] = []
+async def _read_tracks(files: list[UploadFile]) -> list[track_upload.Payload]:
+    payloads: list[track_upload.Payload] = []
     total = 0
-    for f in files:
-        data = await f.read()
+    for file in files:
+        data = await file.read()
         total += len(data)
         if len(data) > TRACK_FILE_MAX_BYTES or total > TRACK_BATCH_MAX_BYTES:
             raise HTTPException(422, "Track upload exceeds the size limit")
-        payloads.append((data, f.filename))
+        payloads.append((data, file.filename))
     return payloads
 
 
-@app.post("/api/upload")
-async def upload(files: List[UploadFile] = File(...),
-                 session_id: Optional[str] = Form(None),
-                 region_id: Optional[str] = Form(None)):
-    _sweep_uploads()
-    payloads = await _read_track_uploads(files)
-    existing = session.get(session_id) if session.has(session_id) else None
-    match upload_mod.ingest_upload(existing, payloads, REGIONS, region_id=region_id):
-        case upload_mod.NoPlate(status, detail):
-            raise HTTPException(status, detail)
-        case upload_mod.UnreadyPlate(region):
-            _ready_or_503(region)
-        case upload_mod.Merged() as m:
-            pass
-    region = m.region
-    if existing is None:
-        sid = session.create({"tracks": m.tracks, "hotspots": m.hotspots,
-                              "region_id": region.id, "sources": m.sources})
-    else:
-        sid = session_id
-        kw = dict(tracks=m.tracks, hotspots=m.hotspots, sources=m.sources)
-        if m.changed:
-            kw["spec"] = None
-        session.update(sid, **kw)
-    tpx = [[crs_to_overview_px(region.geo, x, y) for x, y in t.coords] for t in m.tracks]
-    start = starter_crop(region.geo, tpx, 17, 22,
-                         native_resolution_m=region.cfg["native_resolution_m"])
-    log.info("event=upload session=%s region=%s tracks=%d hotspots=%d recovered=%s",
-             sid, region.id, len(m.tracks), len(m.hotspots), m.recovered)
-    return {"session": sid, "region": region.id, "name": region.name,
-            "overview": f"/regions/{region.id}/overview.png",
-            "overview_size": region.cfg["overview_size"], "tracks": tpx,
-            "track_days": [t.day for t in m.tracks],
-            "hotspots": reopen.hotspots_px(region, m.hotspots), "starter_crop": list(start),
-            "recovered": m.recovered, "skipped_duplicates": m.skipped_files,
-            "skipped_duplicate_tracks": m.skipped_tracks, "dropped_points": m.dropped_points,
-            "journeys_outside_plate": upload_mod.journeys_outside_plate(m.tracks, region),
-            "waypoints_left_out": m.waypoints_left_out,
-            "waypoints_off_plate": upload_mod.waypoints_off_plate(m.hotspots, region),
-            "journey_light": upload_mod.journey_light_meta(m.tracks), "final_dpi": FINAL_DPI}
-
-
-VALID_ICONS = {"", "dot", "peak", "camp", "water", "flag", "camera", "star"}
-# env-overridable so the test harness never writes into the operator's live dir
-UPLOADS_DIR = os.environ.get("TECOPA_UPLOADS", "uploads")
-
-def _sweep_uploads(ttl_seconds=TTL_SECONDS, root=UPLOADS_DIR):
-    """Evict stale photo folders, never one whose session is live: its proof may still
-    point at the photos. A folder's name is its session id."""
-    blobs.evict(Path(root), ttl_seconds, keep=session.has)
-
 @app.post("/api/regions/plan")
-async def region_plan(files: List[UploadFile] = File(...)):
-    """Derive a padded bbox, UTM zone and build estimate from raw tracks."""
-    payloads = await _read_track_uploads(files)
-    resp = upload_mod.plan_region(
-        payloads, REGIONS.keys(), prep_ready=os.path.exists(PREP_PYTHON),
-    )
-    if resp is None:
+async def region_plan(files: Files) -> Answer:
+    """Where a new plate for these tracks would be, and what it would take to build."""
+    plan = track_upload.plan_region(await _read_tracks(files), REGIONS.keys(),
+                                    prep_ready=os.path.exists(PREP_PYTHON))
+    if plan is None:
         raise HTTPException(422, "No track points found in the dropped files")
     log.info("event=region.plan covered=%s epsg=%s id=%s",
-             resp["us_covered"], resp["epsg"], resp["id"])
-    return resp
+             plan["us_covered"], plan["epsg"], plan["id"])
+    return plan
 
 
 class RegionBuildRequest(BaseModel):
     id: str
     name: str
-    bbox: List[float]
+    bbox: list[float]
     epsg: int
 
 
-@app.post("/api/regions/build")
-async def region_build(req: RegionBuildRequest):
-    """Build a new terrain plate from a plan. The client's plan response is
-    untrusted: id shape, US coverage, collision, and the grid budget are all
-    re-checked here before a byte is fetched."""
-    import region_prep
+def _check_build(req: RegionBuildRequest) -> None:
+    """The plan came back from a browser, so every part of it is checked again."""
     if not re.fullmatch(r"[a-z0-9_]{1,64}", req.id):
         raise HTTPException(422, "Region id must be lowercase letters, digits, _")
     if len(req.bbox) != 4:
         raise HTTPException(422, "bbox must be [west, south, east, north]")
-    bbox = tuple(req.bbox)
-    if not regionbuild.bbox_covered(bbox):
+    if not regionbuild.bbox_covered(tuple(req.bbox)):
         raise HTTPException(422, "USGS 3DEP terrain covers the US only")
     if req.id in REGIONS:
         raise HTTPException(409, f"Region id '{req.id}' already exists")
-    if not (32601 <= req.epsg <= 32660):        # what utm_epsg produces; a bad CRS
-        raise HTTPException(422,                 # would otherwise 500 in plan_build
-                            "epsg must be a northern-hemisphere UTM zone (32601-32660)")
-    plan = region_prep.plan_build(bbox, f"EPSG:{req.epsg}")
-    if plan["over_budget"]:
-        raise HTTPException(422,
-            "This area is too large to build from the app (corridor-scale grid). "
-            "Build it deliberately from the terminal: python region_prep.py ...")
-    name = (req.name or "").strip()[:80] or req.id
-    params = {"id": req.id, "name": name, "bbox": bbox, "epsg": req.epsg}
+    if not 32601 <= req.epsg <= 32660:
+        raise HTTPException(
+            422, "epsg must be a northern-hemisphere UTM zone (32601-32660)")
+    if region_prep.plan_build(tuple(req.bbox), f"EPSG:{req.epsg}")["over_budget"]:
+        raise HTTPException(
+            422, "This area is too large to build from the app (corridor-scale grid). "
+                 "Build it deliberately from the terminal: python region_prep.py ...")
 
-    # The worker can start before submit() returns the jid, so the progress lambda
-    # reads it from a holder and set_progress no-ops on the not-yet-known jid --
-    # worst case the first progress line is lost, replaced within a second.
-    holder = {}
 
-    def build_job():
-        # Every path absolute, and the run in the order cache: the Mac app's cwd is
-        # Application Support and a signed bundle must never be written (phase 1
-        # spec 5.4, change 3). orderprep loads the build tools, so import it here.
-        from app.orderprep import cache_env
+@app.post("/api/regions/build")
+async def region_build(req: RegionBuildRequest) -> Answer:
+    _check_build(req)
+    started: list[str] = []                 # the build can start before its job has an id
+
+    def build() -> Answer:
+        # every path is absolute and the work is in the order cache: the Mac app's bundle is
+        # signed, and must never be written
+        from app.orderprep import cache_env  # noqa: PLC0415  # it loads the build tools
         env, cache_dir = cache_env()
         root = os.path.abspath(REGIONS_ROOT)
         result = regionbuild.run_build(
-            dict(params, out_root=root), repo_root=os.getcwd(), regions_root=root,
-            prep_python=os.path.abspath(PREP_PYTHON),
-            prep_script=os.path.abspath(PREP_SCRIPT),
-            labels_script=os.path.abspath(LABELS_SCRIPT),
-            set_progress=lambda s: BUILD_QUEUE.set_progress(holder.get("jid", ""), s),
+            {"id": req.id, "name": req.name.strip()[:80] or req.id, "bbox": tuple(req.bbox),
+             "epsg": req.epsg, "out_root": root},
+            repo_root=os.getcwd(), regions_root=root, prep_python=os.path.abspath(PREP_PYTHON),
+            prep_script=os.path.abspath(PREP_SCRIPT), labels_script=os.path.abspath(LABELS_SCRIPT),
+            set_progress=lambda text: BUILD_QUEUE.set_progress("".join(started), text),
             env=env, cwd=cache_dir)
-        fresh = regions.discover(REGIONS_ROOT)   # build BEFORE mutating: a discover()
-        REGIONS.clear()                          # failure (a malformed region.json
-        REGIONS.update(fresh)                    # elsewhere) must not leave REGIONS
-                                                 # wiped. In-place: refs stay valid.
+        found = regions.discover(REGIONS_ROOT)      # first: a bad plate must not empty the list
+        REGIONS.clear()
+        REGIONS.update(found)
         return {"region": req.id, "labels_note": result["labels_note"]}
 
-    holder["jid"] = jid = BUILD_QUEUE.submit(build_job)
+    jid = BUILD_QUEUE.submit(build)
+    started.append(jid)
     log.info("event=region.build.submit jid=%s id=%s", jid, req.id)
     return {"job": jid}
 
 
-def _job_or_404(queue, jid: str):
+# ---- jobs ----
+
+def _job[T](queue: jobs.ThreadJobQueue[T], jid: str) -> jobs.Job[T]:
     try:
         return queue.status(jid)
     except KeyError:
         raise HTTPException(404, "Unknown or expired job") from None
 
 
-def _job_reply(job, result_url: str) -> dict[str, Any]:
-    match job:
-        case jobs.Done():
-            return {"state": job.state, "error": None, "result": result_url}
-        case jobs.Failed():
-            return {"state": job.state, "error": job.error}
-        case _:
-            return {"state": job.state, "error": None}
+def _job_answer(job: jobs.Job[str], result_url: str) -> Answer:
+    answer: Answer = {"state": job.state,
+                      "error": job.error if isinstance(job, jobs.Failed) else None}
+    return answer | {"result": result_url} if isinstance(job, jobs.Done) else answer
 
 
-# the media type of each kind of result, by the extension its blob key ends in
-MEDIA_TYPES = {".png": "image/png", ".pdf": "application/pdf", ".zip": "application/zip",
-               ".webp": "image/webp", ".mp4": "video/mp4"}
+def _download(key: str) -> FileResponse:
+    """A stored file. Its key ends in the name the download should have."""
+    name = os.path.basename(key)
+    return FileResponse(BLOBS.path(key), filename=name, media_type=delivery.media_type(name))
 
 
-def _job_file(job) -> FileResponse:
-    """A finished job's file. Its blob key ends in the name the download should have."""
+def _job_file(job: jobs.Job[str]) -> FileResponse:
     if not isinstance(job, jobs.Done):
         raise HTTPException(409, f"job is {job.state}")
     if not BLOBS.exists(job.result):
         raise HTTPException(404, "result expired")
-    name = os.path.basename(job.result)
-    return FileResponse(BLOBS.path(job.result), filename=name,
-                        media_type=MEDIA_TYPES[os.path.splitext(name)[1]])
+    return _download(job.result)
+
+
+def _store(key: str, make: Callable[..., bytes], *args: object) -> str:
+    """Make a file and keep it. This is what runs on a queue."""
+    BLOBS.put(key, make(*args))
+    return key
 
 
 @app.get("/api/regions/build/{jid}")
-async def region_build_status(jid: str):
-    job = _job_or_404(BUILD_QUEUE, jid)
+async def region_build_status(jid: str) -> Answer:
+    job = _job(BUILD_QUEUE, jid)
     return {"state": job.state, "progress": BUILD_QUEUE.progress(jid),
             "error": job.error if isinstance(job, jobs.Failed) else None,
             "result": job.result if isinstance(job, jobs.Done) else None}
 
-# Photo upload guards (red-team V1-6): a small file can declare enormous dimensions
-# (decompression bomb) or just be huge. Cap the raw bytes and the decoded pixel count.
-PHOTO_MAX_BYTES = 20 * 1024 * 1024
-PHOTO_MAX_PIXELS = 64_000_000
-# Process-wide PIL backstop: sits above the render output ceiling (spec.MAX_OUTPUT_PIXELS
-# = 120 MP), so it never trips a legitimate render (built via Image.new/fromarray, not
-# decoded from a file) but still bombs out an absurdly large decoded upload.
-Image.MAX_IMAGE_PIXELS = 200_000_000
 
-def _require_session(session_id):
-    """Session or 404, in one store round-trip (was has()+get(), and half the
-    endpoints re-implemented it inline with try/except -- one idiom now)."""
-    try:
-        return session.get(session_id)
-    except KeyError:
-        raise HTTPException(404, "Unknown or expired session")
+@app.get("/api/jobs/{jid}")
+async def job_status(jid: str) -> Answer:
+    return _job_answer(_job(QUEUE, jid), f"/api/jobs/{jid}/result")
 
-def _require_stamped(session_id):
-    """The shared gate for both final endpoints: session -> 404, no stamped spec ->
-    400 (approve a proof first), the region it renders against, the source hashes
-    (for the self-describing manifest), and the edition lineage (living editions)."""
-    st = _require_session(session_id)
-    spec = st.get("spec")
-    if spec is None:
-        raise HTTPException(400, "Approve a proof first")
-    return (spec, _region_or_404(st["region_id"]),
-            st.get("sources", []), st.get("lineage", []))
 
-def _final_manifest(spec, sources, embed_spec, lineage=None, region_pack=None,
-                    animation=None):
-    """Build the provenance manifest for a final, or None when the client opted out of
-    embedding (a share copy: the manifest carries the exact track coordinates). The
-    lineage (living editions) rides along; it is emitted only from the 2nd edition on.
-    The region_pack block (the plate's hash identity) rides the same way -- omitted
-    when the region has no sources.json to name it from."""
-    return (provenance.build_manifest(spec, sources, lineage, animation=animation,
-                                      region_pack=region_pack)
-            if embed_spec else None)
+@app.get("/api/jobs/{jid}/result")
+async def job_result(jid: str) -> FileResponse:
+    return _job_file(_job(QUEUE, jid))
+
+
+# ---- tracks, markers and photos ----
+
+def _sweep_uploads(ttl_seconds: float = TTL_SECONDS, root: str = UPLOADS_DIR) -> None:
+    """Delete old photo folders, never one whose session is live. A folder's name is its
+    session's id."""
+    blobs.evict(Path(root), ttl_seconds, keep=session.has)
+
+
+@app.post("/api/upload")
+async def upload(files: Files, session_id: Annotated[str | None, Form()] = None,
+                 region_id: Annotated[str | None, Form()] = None) -> Answer:
+    """Start a session from track files, or add them to one."""
+    _sweep_uploads()
+    payloads = await _read_tracks(files)
+    existing = session.get(session_id) if session_id and session.has(session_id) else None
+    match track_upload.ingest_upload(existing, payloads, REGIONS, region_id=region_id):
+        case track_upload.NoPlate(status, detail):
+            raise HTTPException(status, detail)
+        case track_upload.Merged() as m:
+            region = m.region
+    spots: list[dict[str, Any]] = [dict(spot) for spot in m.hotspots]
+    if session_id and existing:
+        sid = session_id
+        session.update(sid, tracks=m.tracks, hotspots=spots, sources=m.sources)
+        if m.changed:
+            session.update(sid, spec=None)
+    else:
+        sid = session.create({"tracks": m.tracks, "hotspots": spots, "region_id": region.id,
+                              "sources": m.sources})
+    lines = [[crs_to_overview_px(region.geo, x, y) for x, y in t.coords] for t in m.tracks]
+    log.info("event=upload session=%s region=%s tracks=%d hotspots=%d recovered=%s",
+             sid, region.id, len(m.tracks), len(spots), m.recovered)
+    return {"session": sid, "region": region.id, "name": region.name,
+            "overview": f"/regions/{region.id}/overview.png",
+            "overview_size": region.cfg["overview_size"], "tracks": lines,
+            "track_days": [t.day for t in m.tracks],
+            "hotspots": reopen.hotspots_px(region, spots),
+            "starter_crop": list(starter_crop(
+                region.geo, lines, 17, 22, native_resolution_m=region.cfg["native_resolution_m"])),
+            "recovered": m.recovered, "skipped_duplicates": m.skipped_files,
+            "skipped_duplicate_tracks": m.skipped_tracks, "dropped_points": m.dropped_points,
+            "journeys_outside_plate": track_upload.journeys_outside_plate(m.tracks, region),
+            "waypoints_left_out": m.waypoints_left_out,
+            "waypoints_off_plate": track_upload.waypoints_off_plate(m.hotspots, region),
+            "journey_light": track_upload.journey_light_meta(m.tracks), "final_dpi": FINAL_DPI}
+
 
 @app.post("/api/markers")
-async def set_markers(session_id: str = Form(...), markers: str = Form(...)):
-    """Set per-hotspot label/icon. `markers` is a JSON list of {i, label, icon};
-    editing markers invalidates any stamped spec so the final reflects the edits."""
-    st = _require_session(session_id)
+async def set_markers(session_id: Text, markers: Text) -> Answer:
+    """Set labels and icons, from a JSON list of {i, label, icon}. An entry that makes no
+    sense, or that names an order's photo, is passed over."""
+    st = _session(session_id)
     try:
         edits = json.loads(markers)
-    except Exception:
-        raise HTTPException(422, "markers must be JSON")
+    except ValueError:
+        raise HTTPException(422, "markers must be JSON") from None
     if not isinstance(edits, list):
         raise HTTPException(422, "markers must be a JSON list")
     spots = st["hotspots"]
-    for e in edits:
-        if not isinstance(e, dict):       # a bare string/number entry must not 500
+    for edit in edits:
+        i = edit.get("i") if isinstance(edit, dict) else None
+        if (not isinstance(i, int) or not 0 <= i < len(spots)
+                or orderstudio.owns_photo(st.get("order_dir"), spots[i])):
             continue
-        i = e.get("i")
-        if not isinstance(i, int) or not (0 <= i < len(spots)):
-            continue
-        if st.get("order_dir") and _is_order_photo(spots[i], st["order_dir"]):
-            continue      # an order photo's caption is the Order panel's (/api/order/photo)
-        if "label" in e:
-            spots[i]["label"] = str(e["label"])[:60]
-        if "icon" in e:
-            icon = str(e["icon"])
-            spots[i]["icon"] = icon if icon in VALID_ICONS else ""
-    session.update(session_id, hotspots=spots, spec=None)   # re-proof to apply
+        if "label" in edit:
+            spots[i]["label"] = str(edit["label"])[:60]
+        if "icon" in edit:
+            spots[i]["icon"] = str(edit["icon"]) if str(edit["icon"]) in VALID_ICONS else ""
+    _keep_spots(session_id, st)
     return {"ok": True}
 
-@app.post("/api/photo")
-async def set_photo(session_id: str = Form(...), i: int = Form(...),
-                    file: UploadFile = File(...)):
-    """Attach a photo to hotspot i. Stored under uploads/<session>/ and referenced
-    by path on the spec; the file itself never rides the spec (same as the DEM)."""
-    st = _require_session(session_id)
-    spots = st["hotspots"]
-    if not (0 <= i < len(spots)):
-        raise HTTPException(422, "marker index out of range")
-    _order_photo_locked(st, i)
-    data = await file.read()
+
+def _check_photo(data: bytes) -> None:
     if len(data) > PHOTO_MAX_BYTES:
         raise HTTPException(422, "photo exceeds the size limit")
     try:
-        im = Image.open(io.BytesIO(data))
-        w, h = im.size                           # header read; no full decode yet
-        if w * h > PHOTO_MAX_PIXELS:
-            raise HTTPException(422, "photo dimensions are too large")
-        im.verify()                              # reject corrupt/non-image bytes
-    except HTTPException:
-        raise                                    # keep the specific 422 above
-    except Exception:
-        raise HTTPException(422, "not a readable image")
-    dst_dir = os.path.join(UPLOADS_DIR, session_id)
-    os.makedirs(dst_dir, exist_ok=True)
-    path = os.path.join(dst_dir, f"{i}_{os.path.basename(file.filename or 'photo')}")
-    with open(path, "wb") as f:
-        f.write(data)
-    spots[i]["photo"] = path
-    session.update(session_id, hotspots=spots, spec=None)   # re-proof to apply
+        image = Image.open(io.BytesIO(data))        # the header only
+        width, height = image.size
+        image.verify()
+    except Exception:  # noqa: BLE001  # a stranger's file can fail the decoder in any way
+        raise HTTPException(422, "not a readable image") from None
+    if width * height > PHOTO_MAX_PIXELS:
+        raise HTTPException(422, "photo dimensions are too large")
+
+
+@app.post("/api/photo")
+async def set_photo(session_id: Text, i: Whole, file: OneFile) -> Answer:
+    st = _session(session_id)
+    spot = _spot(st, i)
+    data = await file.read()
+    _check_photo(data)
+    path = Path(UPLOADS_DIR, session_id, f"{i}_{os.path.basename(file.filename or 'photo')}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    spot["photo"] = str(path)
+    _keep_spots(session_id, st)
     return {"ok": True}
 
+
 @app.post("/api/markers/move")
-async def move_marker(session_id: str = Form(...), i: int = Form(...),
-                      px: float = Form(...), py: float = Form(...)):
-    """Persist a hand-dragged hotspot. Convert overview px -> CRS, clamp to region
-    bounds (never reject: 'snap the dot'), write x/y, invalidate the stamped spec so
-    the next proof reflects the move. Returns the clamped position back in overview px
-    so the client can snap the dot to where it actually landed."""
-    st = _require_session(session_id)
-    spots = st["hotspots"]
-    if not (0 <= i < len(spots)):
-        raise HTTPException(422, "marker index out of range")
-    _order_photo_locked(st, i)
+async def move_marker(session_id: Text, i: Whole, px: Number, py: Number) -> Answer:
+    """Put a dragged marker down, inside the plate. The answer is where it landed."""
+    st = _session(session_id)
+    spot = _spot(st, i)
     if not (math.isfinite(px) and math.isfinite(py)):
-        # pydantic parses "nan"/"inf" floats; min/max would propagate NaN into the
-        # stored x/y and poison the session permanently (red-team) -- reject instead.
         raise HTTPException(422, "marker position must be finite")
-    region = _region_or_404(st["region_id"])                 # geo lives on the region
+    region = _region(st["region_id"])
+    west, south, east, north = region.cfg["bounds"]
     x, y = overview_px_to_crs(region.geo, px, py)
-    min_x, min_y, max_x, max_y = region.cfg["bounds"]
-    x = min(max(x, min_x), max_x)                             # clamp, don't reject
-    y = min(max(y, min_y), max_y)
-    spots[i]["x"], spots[i]["y"] = x, y
-    session.update(session_id, hotspots=spots, spec=None)     # re-proof to apply
-    cpx, cpy = crs_to_overview_px(region.geo, x, y)           # snap-back position
-    return {"ok": True, "px": cpx, "py": cpy}
-
-def download_stem(region_id: str) -> str:
-    """The filename stem every deliverable starts with: tecopa_<region_id>. A plate
-    whose id is already the word "tecopa" or begins "tecopa_" (the Tecopa plate itself,
-    tecopa_ca) keeps its id as the stem, so the name does not stutter into
-    "tecopa_tecopa_ca" (sample-kit finding #10). Every other plate's name is unchanged."""
-    if region_id == "tecopa" or region_id.startswith("tecopa_"):
-        return region_id
-    return f"tecopa_{region_id}"
+    spot["x"], spot["y"] = min(max(x, west), east), min(max(y, south), north)
+    _keep_spots(session_id, st)
+    landed_x, landed_y = crs_to_overview_px(region.geo, spot["x"], spot["y"])
+    return {"ok": True, "px": landed_x, "py": landed_y}
 
 
-def download_name(spec, kind: str = "", fmt: str = "png") -> str:
-    """A self-documenting filename for a deliverable, a pure function of the spec:
-    <download_stem>[_edition-<n>][_<yearspan>]<kind>.<fmt>. The edition suffix
-    appears from the second edition on (matching the cartouche); the year span comes
-    from the spec's track_days (the same year_span the cartouche prints, en dash
-    flattened to a filename-safe hyphen). `kind` is "" for prints, "_film" for
-    time-lapses, "_wallpapers" for the bundle zip. Charset stays [a-z0-9._-] by
-    construction: region ids are ^[a-z0-9_]+$ and years are digits. A reprint names
-    the file from the REPRINTED spec (its edition, its years -- there is no clock)."""
-    name = download_stem(spec.region_id)
-    if getattr(spec, "edition", 1) >= 2:
-        name += f"_edition-{spec.edition}"
-    span = year_span(spec.track_days).replace("–", "-")
-    if span:
-        name += f"_{span}"
-    return f"{name}{kind}.{fmt}"
+# ---- proofs ----
+
+def _proof_dpi(spec: CompositionSpec) -> float:
+    """96 for a print. A wallpaper's proof is as much smaller than its final as a print's."""
+    return spec.final_dpi() * PROOF_DPI / FINAL_DPI
 
 
-def _parse_hex_rgb(s: str):
-    """'#rrggbb' -> (r, g, b), or a clean 422 -- the track-color swatch value."""
-    s = (s or "").strip().lstrip("#")
-    if len(s) != 6:
-        raise HTTPException(422, "track_color must be #rrggbb")
-    try:
-        return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
-    except ValueError:
-        raise HTTPException(422, "track_color must be #rrggbb")
+def _refine_dpi(spec: CompositionSpec) -> float:
+    area = (spec.print_w_in + 2 * spec.bleed_in) * (spec.print_h_in + 2 * spec.bleed_in)
+    cap = REFINE_DPI_CAP if spec.output_kind == "print" else spec.final_dpi()
+    return min(cap, (REFINE_MAX_PIXELS / area) ** 0.5, spec.final_dpi())
 
-def _resolve_journey_sun(st, style, sun_hour, sun_azimuth, sun_altitude):
-    """Journey Light (v1.9): resolve the poster's sun and stamp it into `style`. Explicit
-    az+alt (the /api/continue restore path) win; otherwise the sun is derived from the
-    session's timestamped tracks (summit light, or the UI scrubber's local hour). No
-    timestamps -> an honest 422. The resolved angles ride the spec; the GPX times never do."""
-    style["light_mode"] = "journey"
-    if sun_azimuth is not None and sun_altitude is not None:
-        style["sun_azimuth_deg"], style["sun_altitude_deg"] = sun_azimuth, sun_altitude
-        return
-    anchor = solar.track_anchor(st["tracks"])
-    if anchor is None:
-        raise HTTPException(422, "Journey light needs timestamped tracks "
-                                 "(a GPX with <time>). Upload a recorded track, or "
-                                 "switch the light back to Archival.")
-    js = solar.journey_sun(anchor, sun_hour)
-    style["sun_azimuth_deg"] = js["azimuth_deg"]
-    style["sun_altitude_deg"] = js["altitude_deg"]
 
-def _build_spec(sid, crop_px, print_w, print_h, title="", contours=False, compass=True,
-                style=None, biome=False, labels=False, preset=None,
-                light_mode="archival", sun_hour=None, sun_azimuth=None, sun_altitude=None):
-    st = _require_session(sid)
-    region = _region_or_404(st["region_id"])
-    crop = crop_px_to_crs_window(region.geo, *crop_px)
-    # Journey Light: resolve the sun from the session's tracks (or the explicit restore
-    # values) into the style dict before the spec is built; archival leaves style alone.
-    style = dict(style or {})
-    if light_mode == "journey":
-        _resolve_journey_sun(st, style, sun_hour, sun_azimuth, sun_altitude)
-    # A finished poster carries a title block; default to the region's name so the
-    # deliverable never ships bare (the old bare-caption title was unreachable: the
-    # API had no title field). Pass title="-" to render a clean, block-free map.
-    title = (title or "").strip() or region.name
-    if title == "-":
-        title = ""
-    # wallpaper: the sheet IS the device's glass and the deliverable is a clean map
-    # (preset.spec_fields is the single definition); the operator's frame (crop),
-    # style knobs, and the labels/contours/biome toggles all still apply.
-    kw = (preset.spec_fields() if preset is not None
-          else dict(print_w_in=print_w, print_h_in=print_h,
-                    title_text=title, compass=compass))
-    spec = CompositionSpec(
-        region_id=region.id, crs=region.cfg["crs"], crop=crop,
-        native_resolution_m=region.cfg["native_resolution_m"],
-        tracks=[t.coords for t in st["tracks"]],
-        track_days=[t.day for t in st["tracks"]],   # journey grouping (worn/termini)
-        hotspots=st["hotspots"], seed=7,
-        edition=st.get("edition", 1),               # living editions: draws in the cartouche
-        credit_text=credit_line(region),            # data credit: derived, never a form field
-        contours=contours, biome=biome, labels=labels, **kw, **(style or {}))
-    if preset is None and st.get("order_photo"):
-        # an order's photo fields come from its state (orderstudio), never from the form:
-        # the studio's proof paints the layout, band end and box size the print will
-        spec = dataclasses.replace(spec, **st["order_photo"])
-    spec.validate(spec.final_dpi())   # gate on the resolution the FINAL uses, not the proof's
-    # NB: not stamped here -- the caller stamps only after a clean proof render, so a
-    # proof that 422s (e.g. off-DEM) leaves no stamped spec for the async final to enqueue.
-    return spec, region
-
-def _preset_or_422(preset_id: str, custom_px_w: int = 0, custom_px_h: int = 0,
-                   custom_ppi: float = 0.0):
-    pid = (preset_id or "").strip()
-    if pid == "custom":
-        # the escape hatch (red-team 2026-07-17): a device the table doesn't carry.
-        # Only the proof form carries the three custom fields; the bundle/film target
-        # lists stay table-only (their arcnames/keys name table ids), so those call
-        # sites reach this branch with zeros and get the honest sentence below.
-        if not (custom_px_w and custom_px_h and custom_ppi):
-            raise HTTPException(422, "a custom device needs custom_px_w, custom_px_h "
-                                     "and custom_ppi (set them on the Frame step)")
-        try:
-            return wallpaper.custom_preset(custom_px_w, custom_px_h, custom_ppi)
-        except ValueError as e:
-            raise HTTPException(422, str(e))
-    p = wallpaper.PRESETS.get(pid)
-    if p is None:
-        raise HTTPException(422, f"unknown wallpaper preset {preset_id!r}; "
-                                 f"see GET /api/wallpapers/presets")
-    return p
-
-@app.post("/api/proof")
-async def proof(session_id: str = Form(...),
-                x0: float = Form(...), y0: float = Form(...),
-                x1: float = Form(...), y1: float = Form(...),
-                print_w: float = Form(17.0), print_h: float = Form(22.0),
-                title: str = Form(""),
-                contours: bool = Form(False), compass: bool = Form(True),
-                biome: bool = Form(False), labels: bool = Form(False),
-                track_width_pt: float = Form(2.6), track_halo: float = Form(0.7),
-                track_color: str = Form(""), marker_size_in: float = Form(0.24),
-                marker_ring: float = Form(0.09), photo_style: str = Form("mat"),
-                furniture_scale: float = Form(1.0), terrain_depth: float = Form(1.0),
-                shadow_strength: float = Form(0.5),
-                # Looks (v1.13): the server default is the strict no-op, so a client
-                # that never sends them -- and every pre-feature file -- stays plain.
-                # New posters start subtle-on from the CLIENT (store.js).
-                soft_light: float = Form(0.0), haze_strength: float = Form(0.0),
-                # Water (v1.14): both default to the shipped look, so a client that
-                # never sends them -- and every pre-feature file -- stays unchanged.
-                water_depth: float = Form(0.0), dry_lakes: bool = Form(False),
-                light_mode: str = Form("archival"), sun_hour: Optional[float] = Form(None),
-                sun_azimuth_deg: Optional[float] = Form(None),
-                sun_altitude_deg: Optional[float] = Form(None),
-                golden_strength: float = Form(0.7), profile: bool = Form(False),
-                profile_height_in: float = Form(0.9),
-                track_color_by: str = Form("none"),
-                label_place: str = Form("smart"), track_weave: bool = Form(True),
-                output: str = Form("print"), wallpaper_preset: str = Form(""),
-                custom_px_w: int = Form(0), custom_px_h: int = Form(0),
-                custom_ppi: float = Form(0.0), bleed: float = Form(0.0),
-                panels: int = Form(1), panel_gap: float = Form(0.0)):
-    # the Style panel's knobs: all picture decisions, so they ride the spec and the
-    # final renders exactly the styled proof. Out-of-range values 422 via validate().
-    style = {"track_width_pt": track_width_pt, "track_halo": track_halo,
-             "marker_diameter_in": marker_size_in, "marker_ring": marker_ring,
-             "photo_frame_style": photo_style, "furniture_scale": furniture_scale,
-             "terrain_depth": terrain_depth, "shadow_strength": shadow_strength,
-             "soft_light": soft_light, "haze_strength": haze_strength,
-             "water_depth": water_depth, "dry_lakes": dry_lakes,
-             # Journey Light picture decisions (the resolved sun is injected in _build_spec):
-             "golden_strength": golden_strength, "profile": profile,
-             "profile_height_in": profile_height_in,
-             "bleed_in": bleed, "track_color_by": track_color_by,
-             # smart label placement + chronological weave (v1.10): NEW posters default
-             # to the enhanced look (the Form defaults above).
-             "label_place": label_place, "track_weave": track_weave,
-             "panels": panels, "panel_gap_in": panel_gap}
-    if track_color.strip():
-        style["track_rgb"] = _parse_hex_rgb(track_color)
-    if light_mode not in ("archival", "journey"):
-        raise HTTPException(422, "light_mode must be 'archival' or 'journey'")
-    # an unknown output must 422, not silently build a print (same honest-422 pattern
-    # as photo_style / track_color / the preset id itself)
-    if output not in ("print", "wallpaper"):
-        raise HTTPException(422, "output must be 'print' or 'wallpaper'")
-    # wallpaper mode: the preset (not the print_w/print_h form fields) sets the sheet;
-    # "custom" builds a one-off device from the three custom_* fields (the escape hatch)
-    preset = (_preset_or_422(wallpaper_preset, custom_px_w, custom_px_h, custom_ppi)
-              if output == "wallpaper" else None)
-    try:
-        spec, region = _build_spec(session_id, (x0, y0, x1, y1), print_w, print_h,
-                                   title, contours, compass, style, biome, labels,
-                                   preset=preset, light_mode=light_mode, sun_hour=sun_hour,
-                                   sun_azimuth=sun_azimuth_deg, sun_altitude=sun_altitude_deg)
-    except SpecError as e:
-        raise HTTPException(422, str(e))
-    t0 = time.time()
-    try:
-        png = _preview_png(spec, region.dir, _proof_dpi(spec), region.cfg)
-    except SpecError as e:
-        log.info("event=proof.reject session=%s reason=%s", session_id, e)
-        raise HTTPException(422, str(e)) from e
-    # stamped only after a clean render, so a stamped spec always renders
-    session.update(session_id, spec=spec)
-    log.info("event=proof session=%s region=%s kind=%s dpi=%.0f ms=%d",
-             session_id, region.id, spec.output_kind, _proof_dpi(spec),
-             int((time.time() - t0) * 1000))
-    return Response(png, media_type="image/png")
-
-def _preview_png(spec, region_dir, dpi, cfg) -> bytes:
+def _preview(spec: CompositionSpec, region: regions.Region, dpi: float) -> bytes:
     """The picture to judge on screen: the final's own, watermarked, each gap of a set in
-    the wall tone, cut at the trim line. The spec keeps its bleed for the print."""
-    img = render.rasterize(spec, dpi=dpi, region_dir=region_dir, watermark=True, cfg=cfg,
+    the wall tone, cut at the trim line."""
+    img = render.rasterize(spec, dpi=dpi, region_dir=region.dir, watermark=True, cfg=region.cfg,
                            base_cache=BASE_CACHE, ink_cache=INK_CACHE)
     img = panel_geo.paint_gaps(img, spec, dpi)
-    bleed = round(spec.bleed_in * dpi)
-    buf = io.BytesIO()
-    img.crop((bleed, bleed, img.width - bleed, img.height - bleed)).save(buf, "PNG")
-    return buf.getvalue()
+    bleed, out = round(spec.bleed_in * dpi), io.BytesIO()
+    img.crop((bleed, bleed, img.width - bleed, img.height - bleed)).save(out, "PNG")
+    return out.getvalue()
 
-# ---- progressive proof: the refine pass ----
 
-def _render_refine_to_blob(spec, region_dir, key, cfg=None) -> str:
-    """The same preview, sharper: it replaces the draft on screen."""
-    BLOBS.put(key, _preview_png(spec, region_dir, _refine_dpi(spec), cfg))
-    return key
+@app.post("/api/proof")
+async def proof(form: Annotated[compose.ProofForm, Form()]) -> Response:
+    """Paint the picture the form describes. Only a proof that paints is kept as the one to
+    approve."""
+    st = _session(form.session_id)
+    region = _region(st["region_id"])
+    spec = compose.spec_from(form, st, region)
+    start = time.time()
+    png = _preview(spec, region, _proof_dpi(spec))
+    session.update(form.session_id, spec=spec)
+    log.info("event=proof session=%s region=%s kind=%s dpi=%.0f ms=%d", form.session_id,
+             region.id, spec.output_kind, _proof_dpi(spec), (time.time() - start) * 1000)
+    return Response(png, media_type="image/png")
+
 
 @app.post("/api/proof/refine")
-async def proof_refine(session_id: str = Form(...)):
-    """Enqueue the high-dpi refine of the CURRENTLY STAMPED spec. Because /api/proof
-    stamps only on success, the refine always paints exactly the picture the draft
-    showed. skip=true means the draft is already at (or near) the sharpest this
-    output can get -- tiny wallpapers -- and no job was queued. The fixed blob key
-    means each refine supersedes the last; the TTL sweep evicts it with the session."""
-    spec, region, _sources, _lineage = _require_stamped(session_id)
+async def proof_refine(session_id: Text) -> Answer:
+    """The same picture, sharper, as a job. `skip` means the proof is already close to the
+    sharpest this output can be."""
+    spec, region, _ = _approved(session_id)
     dpi = _refine_dpi(spec)
     if dpi <= _proof_dpi(spec) * 1.2:
         return {"skip": True, "dpi": _proof_dpi(spec)}
-    key = f"{session_id}/proof_refine.png"
-    jid = PROOF_QUEUE.submit(_render_refine_to_blob, spec, region.dir, key, region.cfg)
+    jid = PROOF_QUEUE.submit(_store, f"{session_id}/proof_refine.png", _preview, spec, region, dpi)
     log.info("event=proof.refine.submit session=%s dpi=%.0f jid=%s", session_id, dpi, jid)
     return {"skip": False, "job": jid, "dpi": dpi}
 
+
 @app.get("/api/proof/refine/{jid}")
-async def proof_refine_status(jid: str):
-    return _job_reply(_job_or_404(PROOF_QUEUE, jid), f"/api/proof/refine/{jid}/result")
+async def proof_refine_status(jid: str) -> Answer:
+    return _job_answer(_job(PROOF_QUEUE, jid), f"/api/proof/refine/{jid}/result")
+
 
 @app.get("/api/proof/refine/{jid}/result")
-async def proof_refine_result(jid: str):
-    return _job_file(_job_or_404(PROOF_QUEUE, jid))
+async def proof_refine_result(jid: str) -> FileResponse:
+    return _job_file(_job(PROOF_QUEUE, jid))
 
-def _prepare_final(session_id: str, fmt: str, embed_spec: bool):
-    """(spec, region dir, blob key, format, manifest): the arguments of _render_to_blob,
-    for the proof this session approved. The photos are embedded here, so the render and
-    the record hold the same bytes."""
-    fmt = _require_format(fmt)
-    spec, region, sources, lineage = _require_stamped(session_id)
-    _require_format(fmt, spec)
-    spec, manifest = _final_with_record(spec, spec.final_dpi(), sources, embed_spec, lineage,
-                                        provenance.region_pack_for(region.dir, spec), fmt)
-    return spec, region.dir, f"{session_id}/{_delivery_name(spec, fmt)}", fmt, manifest
+
+# ---- finals ----
+
+def _final_work(session_id: str, asked: str, *, embed_spec: bool) -> tuple[Any, ...]:
+    """What `_store` needs to make the final of the approved proof. The photos go in now, so
+    the picture and the record hold the same ones."""
+    delivery.format_for(None, asked)
+    spec, region, record = _approved(session_id)
+    fmt = delivery.format_for(spec, asked)
+    spec, manifest = delivery.with_record(spec, spec.final_dpi(),
+                                          record if embed_spec and fmt == "png" else None)
+    key = f"{session_id}/{delivery.final_name(spec, fmt)}"
+    return key, delivery.final, spec, region.dir, fmt, manifest
+
 
 @app.post("/api/final")
-async def final(session_id: str = Form(...), format: str = Form("png"),
-                embed_spec: bool = Form(True)):
-    work = _prepare_final(session_id, format, embed_spec)
-    try:
-        key = _render_to_blob(*work)
-    except SpecError as e:
-        log.info("event=final.reject session=%s reason=%s", session_id, e)
-        raise HTTPException(422, str(e)) from e
-    name = os.path.basename(key)
-    return FileResponse(BLOBS.path(key), filename=name,
-                        media_type=MEDIA_TYPES[os.path.splitext(name)[1]])
+async def final(session_id: Text, format: Text = "png", embed_spec: Flag = True) -> FileResponse:
+    return _download(_store(*_final_work(session_id, format, embed_spec=embed_spec)))
+
 
 @app.post("/api/final/submit")
-async def final_submit(session_id: str = Form(...), format: str = Form("png"),
-                       embed_spec: bool = Form(True)):
-    """The final as a job, so the request does not wait for a full-size paint."""
-    return {"job": QUEUE.submit(_render_to_blob, *_prepare_final(session_id, format, embed_spec))}
+async def final_submit(session_id: Text, format: Text = "png", embed_spec: Flag = True) -> Answer:
+    return {"job": QUEUE.submit(_store, *_final_work(session_id, format, embed_spec=embed_spec))}
 
 
-# ---- wallpapers: the device-preset table + the multi-device bundle ----
+# ---- wallpapers and films ----
+
+def _fit(spec: CompositionSpec, preset: wallpaper.Preset,
+         region: regions.Region) -> CompositionSpec:
+    """The approved picture on another screen. Nobody has proofed this frame, so its ground is
+    checked here and not after the paint."""
+    fitted = wallpaper.spec_for_preset(spec, preset, tuple(region.cfg["bounds"]))
+    missing = terrain.off_dem(terrain.Plate(region.dir, region.cfg), fitted.crop)
+    if missing > terrain.MAX_OFF_DEM:
+        raise SpecError(f"the {preset.name} frame extends past the region's elevation data "
+                        f"({missing * 100:.0f}% has no DEM coverage)")
+    return fitted
+
+
+def _area(crop: tuple[float, float, float, float]) -> float:
+    return (crop[2] - crop[0]) * (crop[3] - crop[1])
+
 
 @app.get("/api/wallpapers/presets")
-async def wallpaper_presets():
-    """The device-preset table (single source of truth: app/wallpaper.py). The wizard
-    builds its picker from this -- device sizes are never hardcoded client-side."""
-    return [p.meta() for p in wallpaper.PRESETS.values()]
+async def wallpaper_presets() -> list[Answer]:
+    return [preset.meta() for preset in wallpaper.PRESETS.values()]
+
 
 @app.post("/api/wallpapers/submit")
-async def wallpapers_submit(session_id: str = Form(...), presets: str = Form(...),
-                            embed_spec: bool = Form(True)):
-    """The bundle: re-target the ACCEPTED composition at each requested device (crop
-    re-fit per aspect, sheet re-derived from the glass) and enqueue ONE job that
-    renders them all into a zip. Same gate as a final (a proof must be stamped).
-    `presets` is a comma-separated list of preset ids. A device the region can't
-    satisfy (zoom cap / off-DEM) is skipped and reported, never silently dropped;
-    if NO device fits, that's an honest 422."""
-    spec, region, sources, lineage = _require_stamped(session_id)
-    _refuse_set(spec, "wallpaper bundle")
-    # dedupe while keeping order: a repeated id would write two identical arcnames
-    # into one zip (most unzip tools silently keep only one) and render twice.
-    ids = list(dict.fromkeys(p.strip() for p in presets.split(",") if p.strip()))
-    if not ids:
-        raise HTTPException(422, "presets must name at least one wallpaper preset")
-    rp = provenance.region_pack_for(region.dir, spec)
-    items, skipped, fitted = [], [], []
-    for pid in ids:
-        p = _preset_or_422(pid)
+async def wallpapers_submit(session_id: Text, presets: Text, embed_spec: Flag = True) -> Answer:
+    """The approved picture on each screen named, in one zip. A screen the plate cannot fill is
+    in `skipped` with the reason, and `crop_growth` says how much more ground a screen shows
+    than the proof did."""
+    spec, region, record = _approved(session_id)
+    delivery.refuse_set(spec, "wallpaper bundle")
+    names = list(dict.fromkeys(name.strip() for name in presets.split(",") if name.strip()))
+    if not names:
+        raise SpecError("presets must name at least one wallpaper preset")
+    items: list[tuple[CompositionSpec, str]] = []
+    skipped: list[Answer] = []
+    fitted: list[Answer] = []
+    for preset in map(wallpaper.find, names):
         try:
-            pspec = wallpaper.spec_for_preset(spec, p, tuple(region.cfg["bounds"]))
+            own = _fit(spec, preset, region)
         except SpecError as e:
-            skipped.append({"preset": pid, "reason": str(e)})
+            skipped.append({"preset": preset.id, "reason": str(e)})
             continue
-        # off-DEM probe NOW (cheap, DPI-independent): the re-fit crop was never
-        # proofed, and a render-time OffDemError would only surface inside the zip's
-        # SKIPPED.txt -- probing here keeps the response's `skipped` list (which the
-        # UI shows) the complete truth. The worker's per-item catch stays as backstop.
-        nan_frac = terrain.off_dem(terrain.Plate(region.dir, region.cfg), pspec.crop)
-        if nan_frac > terrain.MAX_OFF_DEM:
-            skipped.append({"preset": pid, "reason":
-                            f"the re-fit frame extends past the region's elevation "
-                            f"data ({nan_frac * 100:.0f}% has no DEM coverage)"})
-            continue
-        # loud boundaries: the re-fit is center-preserving but grows the frame to the
-        # device's aspect + zoom floor, and nobody proofed the result -- report how far
-        # each rendered device drifted from the accepted frame (area ratio; 1.0 = the
-        # proofed picture, 2.0 = twice the ground). The UI names growth, never hides it.
-        pa = (spec.crop[2] - spec.crop[0]) * (spec.crop[3] - spec.crop[1])
-        na = (pspec.crop[2] - pspec.crop[0]) * (pspec.crop[3] - pspec.crop[1])
-        fitted.append({"preset": pid, "crop_growth": round(na / pa, 2)})
+        fitted.append({"preset": preset.id,
+                       "crop_growth": round(_area(own.crop) / _area(spec.crop), 2)})
         if embed_spec:
-            # each device file carries a record, so its photos are held to the record
-            # budget NOW: a bundle that would hold an unreadable PNG is a 422, not a job
-            # that fails after the paint. The worker finds the photos embedded already.
             try:
-                pspec, _ = _final_with_record(pspec, pspec.final_dpi(), sources, True,
-                                              lineage, rp, what="wallpaper bundle")
-            except HTTPException as e:
-                raise HTTPException(e.status_code, f"{p.name}: {e.detail}")
-        items.append((pspec, f"{download_stem(region.id)}_{p.id}_{p.px_w}x{p.px_h}.png"))
+                own, _ = delivery.with_record(own, own.final_dpi(), record,
+                                              what="wallpaper bundle")
+            except SpecError as e:
+                raise SpecError(f"{preset.name}: {e}") from None
+        stem = delivery.stem(region.id)
+        items.append((own, f"{stem}_{preset.id}_{preset.px_w}x{preset.px_h}.png"))
     if not items:
-        raise HTTPException(422, "No requested device fits this region: "
-                            + "; ".join(s["reason"] for s in skipped))
-    jid = QUEUE.submit(_render_bundle_to_blob, items, region.dir,
-                       f"{session_id}/{download_name(spec, '_wallpapers', 'zip')}",
-                       region.cfg, sources, embed_spec, lineage, rp)
+        raise SpecError("No requested device fits this region: "
+                        + "; ".join(skip["reason"] for skip in skipped))
+    jid = QUEUE.submit(_store, f"{session_id}/{delivery.name(spec, '_wallpapers', 'zip')}",
+                       delivery.bundle, items, terrain.Plate(region.dir, region.cfg),
+                       record if embed_spec else None)
     log.info("event=wallpapers.submit session=%s region=%s n=%d skipped=%d",
              session_id, region.id, len(items), len(skipped))
     return {"job": jid, "count": len(items), "skipped": skipped, "fitted": fitted}
 
-# ---- time-lapse: the poster as a film ----
 
-# The film's containers: the archival APNG (manifest + ICC, the default) and its share
-# twins -- WebP (ICC only) and MP4 (nothing) -- lossy, manifest-less, for posting on
-# the surfaces that flatten an APNG. Values are the blob-key/file extension (the apng
-# IS a PNG, so it keeps .png and the image/png mapping below).
-TIMELAPSE_FORMATS = {"apng": "png", "webp": "webp", "mp4": "mp4"}
-
-def _timelapse_format_or_422(fmt: str) -> str:
-    """Membership + availability, the _require_format posture: an unknown format and a
-    missing optional encoder are both an honest 422 up front, never a worker error."""
-    fmt = (fmt or "apng").lower()
-    if fmt not in TIMELAPSE_FORMATS:
-        raise HTTPException(422, f"format must be one of {sorted(TIMELAPSE_FORMATS)}")
-    if fmt == "mp4" and not timelapse.MP4_AVAILABLE:
-        raise HTTPException(422, "MP4 export needs the share extra — "
-                                 "pip install -r requirements-share.txt")
-    return fmt
-
-def _timelapse_pacing_or_422(max_frames, step_ms, hold_ms, leader_ms):
-    """Bounds-check the pacing knobs (honest 422, like every other control). Pacing is
-    not a picture decision -- it rides the manifest's animation block, not the spec."""
-    lo_f, hi_f = timelapse.FRAMES_BOUNDS
-    lo_d, hi_d = timelapse.DURATION_MS_BOUNDS
-    if not (lo_f <= int(max_frames) <= hi_f):
-        raise HTTPException(422, f"max_frames must be between {lo_f} and {hi_f}")
-    for name, v in (("step_ms", step_ms), ("hold_ms", hold_ms), ("leader_ms", leader_ms)):
-        if not (lo_d <= int(v) <= hi_d):
-            raise HTTPException(422, f"{name} must be between {lo_d} and {hi_d} ms")
-    return {"max_frames": int(max_frames), "step_ms": int(step_ms),
-            "hold_ms": int(hold_ms), "leader_ms": int(leader_ms)}
-
-def _timelapse_target(spec, region, wallpaper_preset, dpi):
-    """The (spec, dpi) to film: a wallpaper preset re-fits the accepted composition to
-    that device (exact native pixels, at its ppi); a wallpaper accepted-spec keeps its
-    own device ppi; a print sheet films at a bounded, screen-default dpi."""
-    if (wallpaper_preset or "").strip():
-        preset = _preset_or_422(wallpaper_preset)
-        try:
-            tspec = wallpaper.spec_for_preset(spec, preset, tuple(region.cfg["bounds"]))
-        except SpecError as e:
-            raise HTTPException(422, str(e))
-        # the re-fit crop was never proofed: off-DEM probe now (as wallpapers_submit does)
-        nan_frac = terrain.off_dem(terrain.Plate(region.dir, region.cfg), tspec.crop)
-        if nan_frac > terrain.MAX_OFF_DEM:
-            raise HTTPException(422, f"the {preset.name} frame extends past the region's "
-                                f"elevation data ({nan_frac * 100:.0f}% has no DEM coverage)")
-        return tspec, tspec.final_dpi()
+def _film_sheet(spec: CompositionSpec, region: regions.Region, preset: str,
+                dpi: float) -> tuple[CompositionSpec, float]:
+    """What to film, and at what dpi: a screen at its own, or a print at a proof's."""
+    if preset.strip():
+        spec = _fit(spec, wallpaper.find(preset), region)
     if spec.output_kind == "wallpaper":
-        return spec, spec.final_dpi()                    # a wallpaper film uses its ppi
-    d = dpi if (dpi and math.isfinite(dpi) and dpi > 0) else TIMELAPSE_DEFAULT_DPI
-    if not (0 < d <= FINAL_DPI):
-        raise HTTPException(422, f"dpi must be between 1 and {FINAL_DPI}")
-    return spec, float(d)
+        return spec, spec.final_dpi()
+    asked = dpi if math.isfinite(dpi) and dpi > 0 else float(PROOF_DPI)
+    if asked > FINAL_DPI:
+        raise SpecError(f"dpi must be between 1 and {FINAL_DPI}")
+    return spec, asked
 
-def _animation_from_manifest_or_422(anim, spec):
-    """Pacing + dpi from an UNTRUSTED animation block (a reprint of an animated file):
-    clamp each value to its bound, fall back to the spec's own dpi if the stored dpi is
-    unusable. The frame ceiling is enforced separately. A legit film's values are all
-    in-bounds, so they are reproduced verbatim -> the reprint is byte-identical."""
-    def _int(v, d):
-        try:
-            return int(v)
-        except (TypeError, ValueError):
-            return d
-    lo_f, hi_f = timelapse.FRAMES_BOUNDS
-    lo_d, hi_d = timelapse.DURATION_MS_BOUNDS
-    _clamp = lambda v, lo, hi, d: min(max(_int(v, d), lo), hi)
-    pacing = {
-        "max_frames": _clamp(anim.get("max_frames"), lo_f, hi_f, timelapse.DEFAULT_MAX_FRAMES),
-        "step_ms": _clamp(anim.get("step_ms"), lo_d, hi_d, timelapse.DEFAULT_STEP_MS),
-        "hold_ms": _clamp(anim.get("hold_ms"), lo_d, hi_d, timelapse.DEFAULT_HOLD_MS),
-        "leader_ms": _clamp(anim.get("leader_ms"), lo_d, hi_d, timelapse.DEFAULT_LEADER_MS),
-    }
-    try:
-        dpi = float(anim.get("dpi"))
-    except (TypeError, ValueError):
-        dpi = None
-    # a legit film's dpi is a print dpi (<= FINAL_DPI) or a device ppi (<= 600, the
-    # wallpaper screen-ppi ceiling); anything outside that is a crafted value -> fall
-    # back to the spec's own resolution (consistent with the submit path's caps).
-    if dpi is None or not math.isfinite(dpi) or not (0 < dpi <= 600):
-        dpi = spec.final_dpi()
-    # flatten-safe encoding flag (v1.11): strictly `is True` -- a crafted value
-    # degrades to the legacy encode, and a pre-feature film (no key) re-encodes
-    # byte-identically. The one place the untrusted block chooses an encoder branch.
-    return pacing, dpi, anim.get("default_image") is True
 
-def _animation_ceiling_or_422(spec, dpi, max_frames):
-    """Refuse a film past the total-pixel ceiling before any painting; return the frame
-    count. Guards both submit and a reprint of an (untrusted) animated file."""
-    plan = timelapse.frame_plan(spec, max_frames)
-    w, h = spec.pixel_size(dpi)
-    total = len(plan) * w * h
-    if total > MAX_ANIMATION_PIXELS:
-        raise HTTPException(422, f"this film is {total / 1e6:.0f} MP across {len(plan)} "
-                            f"frames, over the {MAX_ANIMATION_PIXELS // 1_000_000} MP "
-                            f"ceiling — choose fewer frames or a smaller target")
-    return len(plan)
+def _film_format(asked: str) -> Literal["apng"] | film.Twin:
+    fmt = (asked or "apng").lower()
+    if fmt == "apng":
+        return "apng"
+    if fmt not in film.TWINS:
+        raise SpecError(f"format must be one of {sorted(['apng', *film.TWINS])}")
+    if fmt == "mp4" and not timelapse.MP4_AVAILABLE:
+        raise SpecError("MP4 export needs the share extra — "
+                        "pip install -r requirements-share.txt")
+    return film.TWINS[fmt]
+
+
+def _moving_sun(motion: str, tracks: list[Any]) -> film.MovingSun | None:
+    if motion == "none":
+        return None
+    if motion not in film.MOTIONS:
+        raise SpecError("light_motion must be none, diurnal, seasonal, or auto")
+    anchor = solar.track_anchor(tracks)
+    if anchor is None:
+        raise SpecError("A Journey Light film needs timestamped tracks (a GPX with <time>).")
+    return film.MovingSun(film.MOTIONS[motion], [t.coords_t for t in tracks], anchor)
+
 
 @app.post("/api/timelapse/submit")
-async def timelapse_submit(session_id: str = Form(...),
-                           max_frames: int = Form(timelapse.DEFAULT_MAX_FRAMES),
-                           step_ms: int = Form(timelapse.DEFAULT_STEP_MS),
-                           hold_ms: int = Form(timelapse.DEFAULT_HOLD_MS),
-                           leader_ms: int = Form(timelapse.DEFAULT_LEADER_MS),
-                           wallpaper_preset: str = Form(""),
-                           dpi: float = Form(0.0),
-                           embed_spec: bool = Form(True),
-                           format: str = Form("apng"),
-                           light_motion: str = Form("none")):
-    """Render an accepted composition as a time-lapse film: the day-ordered journeys
-    accumulate over a static terrain base to the complete poster (the last frame IS the
-    still final -- invariant 1). `format` picks the container: `apng` (default) is the
-    archival film, self-describing and reprintable; `webp` and `mp4` are share twins --
-    lossy, for posting -- which carry NO manifest by construction, so `embed_spec` is
-    IGNORED for them (there is nothing they could embed; the privacy posture is that of
-    an embed_spec=false share copy, always). MP4 needs the optional share extra (an
-    honest 422 when absent). Same stamped-spec gate as a final. Enqueues ONE job ->
-    the existing /api/jobs/{id} -> /result flow (the key's extension maps the media
-    type). The target is the accepted sheet (bounded, screen-default dpi) or a
-    wallpaper preset (exact device pixels)."""
-    fmt = _timelapse_format_or_422(format)   # cheap membership first, like the finals
-    if light_motion not in ("none", "diurnal", "seasonal", "auto"):
-        raise HTTPException(422, "light_motion must be none, diurnal, seasonal, or auto")
-    spec, region, sources, lineage = _require_stamped(session_id)
-    _refuse_set(spec, "film")
-    pacing = _timelapse_pacing_or_422(max_frames, step_ms, hold_ms, leader_ms)
-    tspec, target_dpi = _timelapse_target(spec, region, wallpaper_preset, dpi)
-    frames = _animation_ceiling_or_422(tspec, target_dpi, pacing["max_frames"])
-    # Journey Light film (v1.9): the moving sun repaints the base per frame, so it is a
-    # share twin only (never the reprintable archival APNG) and needs timestamped tracks.
-    track_times = anchor = None
-    if light_motion != "none":
-        if fmt == "apng":
-            raise HTTPException(422, "A Journey Light film (the sun travels with the hike) "
-                                     "is a share twin — choose the WebP or MP4 format.")
-        st = session.get(session_id)
-        anchor = solar.track_anchor(st["tracks"])
-        if anchor is None:
-            raise HTTPException(422, "A Journey Light film needs timestamped tracks "
-                                     "(a GPX with <time>).")
-        track_times = [t.coords_t for t in st["tracks"]]
-    rp = provenance.region_pack_for(region.dir, tspec)
-    if fmt == "apng" and embed_spec:
-        # the APNG carries a record: hold its photos to the record budget NOW (a 422, not
-        # a job that fails after the paint). The animation block is the worker's own, so
-        # the manifest checked here is the one it writes; the worker finds the photos
-        # embedded already. WebP and MP4 carry no manifest, so they skip the budget.
-        tspec, _ = _final_with_record(
-            tspec, target_dpi, sources, True, lineage, rp,
-            animation=timelapse.animation_meta(dpi=target_dpi, default_image=True, **pacing),
-            what="film")
-    jid = QUEUE.submit(_render_timelapse_to_blob, tspec, region.dir,
-                       f"{session_id}/{download_name(tspec, '_film', TIMELAPSE_FORMATS[fmt])}",
-                       target_dpi,
-                       pacing, sources, embed_spec, lineage, rp, fmt,
-                       light_motion, track_times, anchor,
-                       # new films are flatten-safe (the complete poster as the APNG
-                       # default image); the flag rides the manifest so the file
-                       # reprints its own encoding. Pre-feature films keep theirs.
-                       default_image=True)
+async def timelapse_submit(  # noqa: PLR0913  # the form's own fields
+        session_id: Text, max_frames: Whole = timelapse.DEFAULT_MAX_FRAMES,
+        step_ms: Whole = timelapse.DEFAULT_STEP_MS, hold_ms: Whole = timelapse.DEFAULT_HOLD_MS,
+        leader_ms: Whole = timelapse.DEFAULT_LEADER_MS, wallpaper_preset: Text = "",
+        dpi: Number = 0.0, embed_spec: Flag = True, format: Text = "apng",
+        light_motion: Text = "none") -> Answer:
+    """The approved picture as a film: its journeys arrive in order, and the last frame is the
+    poster. An APNG carries the poster's record. A WebP or an MP4 never does."""
+    fmt = _film_format(format)
+    if fmt == "apng" and light_motion in film.MOTIONS:
+        raise SpecError("A Journey Light film (the sun travels with the hike) "
+                        "is a share twin — choose the WebP or MP4 format.")
+    spec, region, record = _approved(session_id)
+    sun = _moving_sun(light_motion, _session(session_id)["tracks"])
+    out = (film.Archive(record if embed_spec else None) if fmt == "apng"
+           else film.Share(fmt, sun))
+    delivery.refuse_set(spec, "film")
+    pacing = film.Pacing(max_frames, step_ms, hold_ms, leader_ms)
+    pacing.check()
+    spec, dpi = _film_sheet(spec, region, wallpaper_preset, dpi)
+    frames = film.frame_count(spec, dpi, pacing)
+    if isinstance(out, film.Archive) and out.record:
+        spec, _ = delivery.with_record(
+            spec, dpi, out.record, what="film",
+            animation=film.animation(dpi, pacing, default_image=True))
+    jid = QUEUE.submit(_store, f"{session_id}/{delivery.name(spec, '_film', out.ext)}",
+                       film.make, spec, dpi, pacing, out, region.dir)
     log.info("event=timelapse.submit session=%s region=%s frames=%d dpi=%.0f fmt=%s motion=%s",
-             session_id, region.id, frames, target_dpi, fmt, light_motion)
+             session_id, region.id, frames, dpi, out.ext, light_motion)
     return {"job": jid, "frames": frames}
 
 
-@app.get("/api/jobs/{jid}")
-async def job_status(jid: str):
-    return _job_reply(_job_or_404(QUEUE, jid), f"/api/jobs/{jid}/result")
-
-@app.get("/api/jobs/{jid}/result")
-async def job_result(jid: str):
-    return _job_file(_job_or_404(QUEUE, jid))
-
-
-# ---- self-describing posters: reprint from the file alone (no session, no DB) ----
-def _reopen_http(exc: Exception) -> HTTPException:
-    if isinstance(exc, reopen.PlateNotReadyError):
-        log.warning("event=plate.not_ready region=%s report=%s", exc.region.id, exc.report)
-        return HTTPException(503, _not_ready_detail(exc.report))
-    return HTTPException(422, str(exc))
-
+# ---- a poster file, opened again ----
 
 @app.post("/api/reprint/inspect")
-async def reprint_inspect(file: UploadFile = File(...)):
-    """Read a poster's provenance without rendering (builds no spec)."""
-    try:
-        manifest = reopen.extract_manifest(await file.read())
-    except SpecError as e:
-        raise HTTPException(422, str(e))
-    body = reopen.encode_inspect(reopen.inspect_manifest(manifest, REGIONS))
-    return Response(content=body, media_type="application/json")
+async def reprint_inspect(file: OneFile) -> Response:
+    """What a poster file says about itself. It builds no spec."""
+    manifest = reopen.extract_manifest(await file.read())
+    return Response(reopen.encode_inspect(reopen.inspect_manifest(manifest, REGIONS)),
+                    media_type="application/json")
+
 
 @app.post("/api/reprint")
-async def reprint(file: UploadFile = File(...), format: str = Form("png"),
-                  allow_plate_mismatch: bool = Form(False),
-                  embed_spec: bool = Form(True)):
-    """Re-render a Tecopa Plateworks PNG at print resolution from the file alone."""
-    fmt = _require_format(format)      # cheap membership check BEFORE reading the file
+async def reprint(file: OneFile, format: Text = "png", allow_plate_mismatch: Flag = False,
+                  embed_spec: Flag = True) -> Response:
+    """The poster again, at full size, from its file alone. A film is painted as a job."""
+    delivery.format_for(None, format)
     data = await file.read()
-    try:
-        manifest, spec = reopen.load_spec(data)
-        _require_format(fmt, spec)
-        region = reopen.resolve_plate(spec, "reprint", manifest, REGIONS,
-                                      allow_plate_mismatch=allow_plate_mismatch)
-    except (SpecError, reopen.PlateNotReadyError) as e:
-        raise _reopen_http(e)
-    pack = provenance.region_pack_for(region.dir, spec)
-    anim = manifest.get("animation")
-    if isinstance(anim, dict):
-        _refuse_set(spec, "film")
+    manifest, spec = reopen.load_spec(data)
+    fmt = delivery.format_for(spec, format)
+    region = reopen.resolve_plate(spec, "reprint", manifest, REGIONS,
+                                  allow_plate_mismatch=allow_plate_mismatch)
+    record = delivery.Record(manifest.get("sources", []), manifest.get("lineage", []),
+                             provenance.region_pack_for(region.dir, spec)) if embed_spec else None
+    block = manifest.get("animation")
+    if isinstance(block, dict):
+        delivery.refuse_set(spec, "film")
         if fmt != "png":
-            raise HTTPException(422, "a time-lapse is PNG-only")
-        pacing, tl_dpi, tl_default = _animation_from_manifest_or_422(anim, spec)
-        frames = _animation_ceiling_or_422(spec, tl_dpi, pacing["max_frames"])
-        key = (f"reprint/{hashlib.sha256(data).hexdigest()[:16]}/"
-               f"{download_name(spec, '_film', 'png')}")
-        jid = QUEUE.submit(_render_timelapse_to_blob, spec, region.dir, key, tl_dpi,
-                           pacing, manifest.get("sources", []), embed_spec,
-                           manifest.get("lineage", []), pack, default_image=tl_default)
-        log.info("event=reprint.timelapse region=%s frames=%d dpi=%.0f",
-                 spec.region_id, frames, tl_dpi)
+            raise SpecError("a time-lapse is PNG-only")
+        pacing, dpi, default_image = film.from_record(block, spec)
+        frames = film.frame_count(spec, dpi, pacing)
+        key = f"reprint/{hashlib.sha256(data).hexdigest()[:16]}/{delivery.name(spec, '_film')}"
+        jid = QUEUE.submit(_store, key, film.make, spec, dpi, pacing,
+                           film.Archive(record, default_image), region.dir)
+        log.info("event=reprint.timelapse region=%s frames=%d dpi=%.0f", region.id, frames, dpi)
         return JSONResponse({"job": jid, "frames": frames})
-    t0 = time.time()
+    start = time.time()
     try:
-        img = render.rasterize(spec, dpi=spec.final_dpi(), region_dir=region.dir,
-                               watermark=False, cfg=region.cfg)
-    except SpecError as e:
-        raise HTTPException(422, str(e))
+        out = delivery.final(spec, region.dir, fmt, record.manifest(spec) if record else None)
+    except SpecError:
+        raise
     except Exception:
-        log.exception("event=reprint.render_error region=%s", spec.region_id)
-        raise HTTPException(422, "This poster's embedded recipe couldn't be rendered.")
-    out = _encode_delivery(img, spec, fmt,
-                           _final_manifest(spec, manifest.get("sources", []), embed_spec,
-                                           manifest.get("lineage", []), region_pack=pack),
-                           spec.final_dpi())
+        log.exception("event=reprint.render_error region=%s", region.id)
+        raise SpecError("This poster's embedded recipe couldn't be rendered.") from None
     log.info("event=reprint region=%s fmt=%s embed=%s ms=%d",
-             spec.region_id, fmt, embed_spec, int((time.time() - t0) * 1000))
-    return StreamingResponse(io.BytesIO(out), media_type=_delivery_media(spec, fmt),
-                             headers={"Content-Disposition":
-                                      f'attachment; filename="{_delivery_name(spec, fmt)}"'})
+             region.id, fmt, embed_spec, (time.time() - start) * 1000)
+    name = delivery.final_name(spec, fmt)
+    return Response(out, media_type=delivery.media_type(name),
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
-# ---- living editions: the poster is the save file (POST /api/continue) ----
 @app.post("/api/continue")
-async def continue_poster(file: UploadFile = File(...),
-                          allow_plate_mismatch: bool = Form(False)):
-    """Open a Tecopa Plateworks PNG for its next edition."""
-    try:
-        return reopen.continue_poster(await file.read(), REGIONS,
-                                      allow_plate_mismatch=allow_plate_mismatch)
-    except (SpecError, reopen.PlateNotReadyError) as e:
-        raise _reopen_http(e)
+async def continue_poster(file: OneFile, allow_plate_mismatch: Flag = False) -> Answer:
+    """Open a poster file as a session, for its next edition."""
+    return reopen.continue_poster(await file.read(), REGIONS,
+                                  allow_plate_mismatch=allow_plate_mismatch)
 
-# The order studio: Open an order's plate and spec in the studio, Save to order, Approve.
-# The session holds the proofed spec under "spec" (/api/proof stamps it) and the order's
-# folder under "order_dir" (Open sets it). The logic is app/orderstudio.py.
-def _order_session(session_id):
-    """(session, order) for a session Open made, or 409."""
-    st = _require_session(session_id)
-    if not st.get("spec"):
-        raise HTTPException(409, "Render a proof first")
+
+# ---- orders in the studio (app/orderstudio.py) ----
+
+def _order(st: session.NewSession) -> order_mod.Order:
     if not st.get("order_dir"):
         raise HTTPException(409, "This session was not opened from an order")
-    try:
-        return st, order_mod.load(st["order_dir"])
-    except order_mod.OrderError as e:
-        raise HTTPException(409, str(e))
+    return order_mod.load(st["order_dir"])
+
+
+def _proofed_order(session_id: str) -> tuple[CompositionSpec, order_mod.Order]:
+    st = _session(session_id)
+    spec = st.get("spec")
+    if not spec:
+        raise HTTPException(409, "Render a proof first")
+    return spec, _order(st)
+
 
 @app.get("/api/orders")
-async def orders_list():
+async def orders_list() -> Any:
     return orderstudio.list_orders()
 
+
 @app.post("/api/order/open")
-async def order_open(folder: str = Form(...)):
-    """Open an order in the studio: its plate joins the region registry, and a session
-    starts from the spec Finish would print (the saved one, else the default)."""
-    root = os.path.realpath(order_mod.orders_root())
+async def order_open(folder: Text) -> Answer:
+    """Open an order: its plate joins the others, and a session starts from the spec that
+    Finish would print."""
     real = os.path.realpath(os.path.expanduser(folder))
-    if real == root or not real.startswith(root + os.sep) \
-            or not os.path.isfile(os.path.join(real, "order.toml")):
+    if (not orderstudio.under(real, order_mod.orders_root())
+            or not os.path.isfile(os.path.join(real, "order.toml"))):
         raise HTTPException(404, "Not an order in the orders folder")
-    try:
+    with _reading("The order's saved spec or plate"):
         order = order_mod.load(real)
         state = order_mod.read_state(order)
         spec = orderspec.order_spec(order, state)
-        plate = orderspec.plate_dir(state)
         plate_id = state["plate"]["id"]
-        region = regions.Region(plate_id, os.path.dirname(plate))
-    except order_mod.OrderError as e:
-        raise HTTPException(409, str(e))
-    except (SpecError, TypeError, ValueError, KeyError, AttributeError) as e:
-        # a hand-edited manual.spec or region.json: say what is wrong, not a 500
-        raise HTTPException(409, f"The order's saved spec or plate cannot be read "
-                                 f"({type(e).__name__}: {e}). Run Prepare, then open "
-                                 f"the order again.")
+        region = regions.Region(plate_id, os.path.dirname(orderspec.plate_dir(state)))
     REGIONS[plate_id] = region
-    # order_view: the spec the photo panel measures on until a proof is stamped;
-    # order_photo: the photo fields every studio proof of this order paints (_build_spec)
-    resp = reopen.open_spec_session(spec, region, extra={
-        "order_dir": real, "order_view": spec,
-        "order_photo": orderstudio._photo_fields(spec)})
-    if not _under(region.dir, REGIONS_ROOT):
-        # the static /regions mount serves REGIONS_ROOT only; a built plate lives in the order
-        resp["overview"] = f"/api/order/plate/{plate_id}/overview.png"
-    resp["hotspots"] = reopen.hotspots_px(
-        region, session.get(resp["session"])["hotspots"],
-        is_order_photo=lambda s: _is_order_photo(s, real))
-    resp["order"] = {"folder": real, "title": order.title,
-                     "approved": orderstudio.approval_ok(order, state),
-                     "photo_view": orderstudio.photo_view(order, state, spec,
-                                                          _proof_dpi(spec))}
-    return resp
+    answer = reopen.open_spec_session(spec, region, extra={
+        "order_dir": real, "order_view": spec, "order_photo": orderstudio.photo_fields(spec)})
+    if not orderstudio.under(region.dir, REGIONS_ROOT):
+        answer["overview"] = f"/api/order/plate/{plate_id}/overview.png"
+    answer["hotspots"] = reopen.hotspots_px(
+        region, session.get(answer["session"])["hotspots"],
+        is_order_photo=lambda spot: orderstudio.owns_photo(real, spot))
+    answer["order"] = {"folder": real, "title": order.title,
+                       "approved": orderstudio.approval_ok(order, state),
+                       "photo_view": orderstudio.photo_view(order, state, spec, _proof_dpi(spec))}
+    return answer
 
-def _is_order_photo(hs, order_dir):
-    """A hotspot whose photo is the order's own work JPEG (Prepare's work/photos)."""
-    photo = hs.get("photo") if isinstance(hs, dict) else None
-    return isinstance(photo, str) and _under(photo, order_dir) \
-        and os.path.basename(os.path.dirname(photo)) == "photos"
-
-def _order_photo_locked(st, i):
-    """409 when hotspot i of an order's session is one of the order's photos: the Order
-    panel edits it (/api/order/photo), so the saved spec and order_spec agree."""
-    if st.get("order_dir") and _is_order_photo(st["hotspots"][i], st["order_dir"]):
-        raise HTTPException(409, "This marker is an order photo: edit it in the Order panel.")
 
 @app.post("/api/order/photo")
-async def order_photo(session_id: str = Form(...), file: str = Form(""),
-                      change: str = Form("{}")):
-    """The studio's photo controls for an opened order: place a tray photo (spot, or
-    spot_px on the proof), move a box (box, in inches), crop, caption, drop or restore
-    one photo (`file`), or, with `file` empty, move the band to the other end
-    (band_side). `change` is a JSON object; an empty one only answers. An edit clears the
-    approval and unstamps the proof: render a proof again to see it. Answers the photo
-    panel (orderstudio.photo_view) plus the session's hotspots, the frame in overview px
-    and whether that frame moved (`reframed`: the layout or the band's end changed)."""
-    st = _require_session(session_id)
-    if not st.get("order_dir"):
-        raise HTTPException(409, "This session was not opened from an order")
-    try:
-        order = order_mod.load(st["order_dir"])
-    except order_mod.OrderError as e:
-        raise HTTPException(409, str(e))
+async def order_photo(session_id: Text, file: Text = "", change: Text = "{}") -> Answer:
+    """Change one of the order's photos (`file`), or with no file, move the band. `change` is a
+    JSON object, and an empty one only answers. A change undoes the approval and the proof."""
+    st = _session(session_id)
+    order = _order(st)
     try:
         parsed = json.loads(change)
     except ValueError:
-        raise HTTPException(422, "change must be JSON")
-    region = _region_or_404(st["region_id"])
+        raise HTTPException(422, "change must be JSON") from None
+    region = _region(st["region_id"])
     view = st.get("spec") or st.get("order_view")
-    try:
+    with _reading("The order's photos"):
         out = orderstudio.edit_photo(order, file, parsed, view=view,
-                                     dpi=_proof_dpi(view) if view else orderstudio.PROOF_DPI)
-    except orderstudio.PhotoNotFound as e:
-        raise HTTPException(404, str(e))
-    except orderstudio.PhotoChangeError as e:
-        raise HTTPException(422, str(e))
-    except order_mod.OrderError as e:
-        raise HTTPException(409, str(e))
-    except (SpecError, TypeError, ValueError, KeyError, AttributeError) as e:
-        raise HTTPException(409, f"The order's photos cannot be read ({type(e).__name__}: "
-                                 f"{e}). Run Prepare, then open the order again.")
+                                     dpi=_proof_dpi(view) if view else PROOF_DPI)
+
+    def is_own(spot: object) -> bool:
+        return orderstudio.owns_photo(order.dir, spot)
+
     spots = st["hotspots"]
     if out["edited"] or out["relaid"]:
-        spots = ([h for h in spots if not _is_order_photo(h, order.dir)]
-                 + [dict(h) for h in out["view"].hotspots if _is_order_photo(h, order.dir)])
+        spots = ([spot for spot in spots if not is_own(spot)]
+                 + [dict(spot) for spot in out["view"].hotspots if is_own(spot)])
         session.update(session_id, hotspots=spots, spec=None, order_view=out["view"],
-                       order_photo=orderstudio._photo_fields(out["view"]))
-    answer = {k: v for k, v in out.items() if k not in ("state", "view")}
-    answer["hotspots"] = reopen.hotspots_px(
-        region, spots, is_order_photo=lambda s: _is_order_photo(s, order.dir))
-    answer["crop_px"] = reopen.crop_to_overview_px(region.geo, out["view"].crop)
-    return answer
+                       order_photo=orderstudio.photo_fields(out["view"]))
+    return {**{key: value for key, value in out.items() if key not in ("state", "view")},
+            "hotspots": reopen.hotspots_px(region, spots, is_order_photo=is_own),
+            "crop_px": reopen.crop_to_overview_px(region.geo, out["view"].crop)}
 
-def _under(path, root):
-    """True when path resolves (realpath) inside root."""
-    root = os.path.realpath(root)
-    return os.path.realpath(path).startswith(root + os.sep)
 
 @app.get("/api/order/plate/{plate_id}/overview.png")
-async def order_plate_overview(plate_id: str):
-    """The overview image of a plate that Open registered from an order's folder. Only a
-    registered plate whose folder is inside the orders folder is served."""
+async def order_plate_overview(plate_id: str) -> FileResponse:
+    """The overview of a plate in an order's folder, which /regions does not serve."""
     region = REGIONS.get(plate_id)
     path = os.path.join(region.dir, "overview.png") if region else ""
-    if not region or not _under(region.dir, order_mod.orders_root()) \
-            or not os.path.isfile(path):
+    if (not region or not orderstudio.under(region.dir, order_mod.orders_root())
+            or not os.path.isfile(path)):
         raise HTTPException(404, "No such plate overview")
     return FileResponse(path, media_type="image/png")
 
+
 @app.post("/api/order/save")
-async def order_save(session_id: str = Form(...)):
-    """Save to order: the session's proofed spec becomes the order's spec, and the proof
-    files are written again from it."""
-    st, order = _order_session(session_id)
-    try:
-        out = orderstudio.save_spec(order, st["spec"])
-    except order_mod.OrderError as e:
-        raise HTTPException(409, str(e))
+async def order_save(session_id: Text) -> Answer:
+    """Make the proof's spec the order's, and write its proof files again."""
+    spec, order = _proofed_order(session_id)
+    out = orderstudio.save_spec(order, spec)
     answer = {"saved": True, "approved": orderstudio.approval_ok(order, out["state"]),
               "proof": out["proof"]}
-    if out["proof_error"]:
-        answer["proof_error"] = out["proof_error"]
-    return answer
+    return answer | ({"proof_error": out["proof_error"]} if out["proof_error"] else {})
+
 
 @app.post("/api/order/approve")
-async def order_approve(session_id: str = Form(...)):
-    st, order = _order_session(session_id)
-    try:
-        state = orderstudio.approve(order, st["spec"])
-    except order_mod.OrderError as e:
-        raise HTTPException(409, str(e))
-    return {"approved": True, "at": state["approval"]["at"]}
+async def order_approve(session_id: Text) -> Answer:
+    spec, order = _proofed_order(session_id)
+    return {"approved": True, "at": orderstudio.approve(order, spec)["approval"]["at"]}
 
-# Debug routes for the `tecopa` tool, present only under TECOPA_DEBUG=1, which the
-# macOS launcher sets. Every route is read-only except POST /api/debug/studio, and
-# that one changes only the studio report buffer in app.debug: no session, no job,
-# no cache, no plate, and nothing on disk. With the gate off this router is never
-# included, so every /api/debug path falls through to the static mount: a 404 for a
-# GET, and a 405 for the studio's POST.
-# DEBUG_FORMS holds the functions and not their names, so a renamed route breaks
-# this import. It is built with the gate off too, so the tests see that break.
-# This block stays above the two mounts: the "/" mount answers every path below it.
-DEBUG_FORMS = {"proof": proof, "final_submit": final_submit,
-               "wallpapers_submit": wallpapers_submit,
-               "timelapse_submit": timelapse_submit,
-               "reprint": reprint, "continue": continue_poster}
+
+# ---- the debug routes and the studio's own files ----
+
+# The fields of each route the `tecopa` tool sends a form to. They are read from the
+# functions, so a renamed route breaks this line.
+DEBUG_FORMS = {"proof": compose.ProofForm.names()} | {
+    name: list(inspect.signature(route).parameters) for name, route in (
+        ("final_submit", final_submit), ("wallpapers_submit", wallpapers_submit),
+        ("timelapse_submit", timelapse_submit), ("reprint", reprint),
+        ("continue", continue_poster))}
 if debug.enabled():
     app.include_router(debug.build_router(
         queues={"render": QUEUE, "build": BUILD_QUEUE, "proof": PROOF_QUEUE},
@@ -1495,19 +840,18 @@ if debug.enabled():
         started=STARTED, forms=DEBUG_FORMS, regions=REGIONS,
         proof_form=reopen.proof_form, crop_px=reopen.crop_to_overview_px))
 
-app.mount("/regions", StaticFiles(directory=REGIONS_ROOT), name="regions")
-# The studio is found beside this module, never through the cwd: the Mac app runs
-# the engine with its working directory in Application Support (phase 1 spec 5.4).
-class _StudioFiles(StaticFiles):
-    """The studio files, revalidated on every load. The Mac app's web view keeps its
-    cache across app updates, and with no Cache-Control WebKit would hold an old
-    app.js by heuristic freshness. no-cache still answers 304 through the ETag."""
 
-    def file_response(self, *args, **kwargs):
+class _StudioFiles(StaticFiles):
+    """The studio, checked for changes on every load: the Mac app keeps its web cache when the
+    app is updated."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
         response = super().file_response(*args, **kwargs)
         response.headers["Cache-Control"] = "no-cache"
         return response
 
 
-app.mount("/", _StudioFiles(directory=os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                                   "static"), html=True), name="static")
+# "/" answers every path that nothing above it did, so these two stay last.
+app.mount("/regions", StaticFiles(directory=REGIONS_ROOT), name="regions")
+app.mount("/", _StudioFiles(directory=Path(__file__).resolve().parent / "static", html=True),
+          name="static")

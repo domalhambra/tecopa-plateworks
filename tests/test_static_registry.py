@@ -182,9 +182,8 @@ def test_debug_hook_sends_the_state_keys_the_engine_keeps():
 def test_the_studio_sends_a_set_with_the_engines_own_field_names():
     """The two set fields have one name each on the wire. A typo here would send a
     set as a single sheet with no error, because FastAPI ignores an unknown field."""
-    import inspect
-    from app import main
-    params = inspect.signature(main.proof).parameters
+    from app.compose import ProofForm
+    params = ProofForm.names()
     assert "panels" in params and "panel_gap" in params
     api = (STATIC / "api.js").read_text(encoding="utf-8")
     assert re.search(r"\bpanels: panels > 1 \? panels : undefined", api)

@@ -13,11 +13,11 @@ from typing import Any, Literal
 
 import numpy as np
 
+from app import compose, provenance, session, wallpaper
 from app import panels as panel_geo
-from app import provenance, session, wallpaper
 from app.geo import RegionGeo, crs_to_overview_px
 from app.ingest import Track
-from app.regions import Region
+from app.regions import Region, ready
 from app.spec import (
     EDITION_MAX,
     FINAL_DPI,
@@ -43,21 +43,6 @@ _NO_MANIFEST_MSG = (
     "Only PNG finals exported with reprint data embedded are self-describing."
 )
 _NOT_IN_THE_REPLY = ("pack_version", "labels", "biome", "dry_lakes")
-# /api/proof form restore: spec fields grouped by form scalar type, plus the 7 that rename.
-_FORM_GROUPS: tuple[tuple[Callable[[Any], Any], tuple[str, ...]], ...] = (
-    (float, ("print_w_in", "print_h_in", "track_width_pt", "track_halo", "marker_diameter_in",
-             "marker_ring", "furniture_scale", "terrain_depth", "shadow_strength", "soft_light",
-             "haze_strength", "water_depth", "golden_strength", "profile_height_in", "bleed_in",
-             "panel_gap_in")),
-    (bool, ("contours", "compass", "biome", "labels", "dry_lakes", "profile", "track_weave")),
-    (str, ("photo_frame_style", "light_mode", "track_color_by", "label_place", "output_kind")),
-    (int, ("panels",)),
-)
-_FORM_RENAME = {
-    "print_w_in": "print_w", "print_h_in": "print_h", "marker_diameter_in": "marker_size_in",
-    "photo_frame_style": "photo_style", "output_kind": "output", "bleed_in": "bleed",
-    "panel_gap_in": "panel_gap",
-}
 _PREFILL_TOP = (
     "print_w_in", "print_h_in", "panels", "panel_gap_in", "contours", "compass", "biome", "labels",
 )
@@ -73,14 +58,6 @@ _PREFILL_STYLE = {
 }
 
 PlateVerdict = Literal["verified", "unverifiable", "mismatch"]
-
-
-class PlateNotReadyError(Exception):
-    """The named plate's DEM is missing or drifts from region.json (HTTP 503)."""
-
-    def __init__(self, region: Region, report: dict[str, Any]) -> None:
-        super().__init__(region.id)
-        self.region, self.report = region, report
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,9 +231,7 @@ def resolve_plate(spec: CompositionSpec, verb: Literal["reprint", "continue"],
             raise SpecError(f"Region {spec.region_id!r} isn't built on this server, "
                             f"so this poster can't be {done} here.{painted}")
         case Plate(region, version, verdict):
-            report = region.readiness()
-            if not report.get("ready"):
-                raise PlateNotReadyError(region, report)
+            ready(region)
             if verdict == "mismatch" and not allow_plate_mismatch:
                 raise SpecError(
                     f"this poster was painted on the {spec.region_id} plate {file_version}; "
@@ -321,10 +296,8 @@ def proof_form(spec: CompositionSpec) -> dict[str, Any]:
     """The /api/proof form fields that rebuild `spec`, with every value a form scalar."""
     raw_title: object = spec.title_text
     title = raw_title.strip() if isinstance(raw_title, str) else ""
-    form: dict[str, Any] = {
-        _FORM_RENAME.get(attr, attr): coerce(getattr(spec, attr))
-        for coerce, attrs in _FORM_GROUPS for attr in attrs}
-    form.update(title=title or "-", track_color=_track_hex(spec))
+    form = compose.form_of(spec)
+    form.update(title=title or "-", track_color=_track_hex(spec), output=spec.output_kind)
     if spec.light_mode == "journey":
         for key in ("sun_azimuth_deg", "sun_altitude_deg"):
             if (angle := getattr(spec, key)) is not None:

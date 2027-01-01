@@ -17,7 +17,7 @@ import time
 
 from PIL import Image, ImageCms
 
-from app.main import SRGB_PROFILE
+from app.delivery import SRGB_PROFILE
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -25,8 +25,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ENGINE = """
 import hashlib, sys
 from PIL import Image
-from app.main import SRGB_PROFILE, _encode_final
-png = _encode_final(Image.new("RGB", (8, 8), (200, 120, 40)), "png", {"k": "v"}, dpi=300)
+from app.delivery import SRGB_PROFILE, encode
+png = encode(Image.new("RGB", (8, 8), (200, 120, 40)), "png", {"k": "v"}, 300)
 sys.stdout.write(SRGB_PROFILE.hex() + " " + hashlib.sha256(png).hexdigest())
 """
 
@@ -80,6 +80,6 @@ def test_the_profile_still_parses_as_srgb():
 
 
 def test_a_png_final_carries_the_profile_byte_for_byte():
-    from app.main import _encode_final
-    png = _encode_final(Image.new("RGB", (8, 8), (200, 120, 40)), "png", dpi=300)
+    from app.delivery import encode
+    png = encode(Image.new("RGB", (8, 8), (200, 120, 40)), "png", None, 300)
     assert Image.open(io.BytesIO(png)).info["icc_profile"] == SRGB_PROFILE

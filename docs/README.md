@@ -75,7 +75,7 @@ notes on what changed against the spec while it ran.
 | `superpowers/plans/2026-08-10-softlight-haze-heroplate-plan.md` | Changing `app/looks.py`. The seam's first two passes. The Blender CLI in it was removed on 2027-01-01. |
 | `superpowers/plans/2026-08-15-real-network-demo-tracks.md` | Changing `scripts/track_network.py` or `scripts/fetch_track_network.py`. The build record of the demo-track spec. |
 | `superpowers/plans/2026-08-16-collector-register-copy-rework.md` | Editing landing copy. The final copy verbatim, plus the four dated in-place amendments it makes to `marketing.md`. |
-| `superpowers/plans/2026-09-01-dem-geometry-gate.md` | Changing `_ready_or_503` or readiness. Why there is no override, no hook, and no cache. |
+| `superpowers/plans/2026-09-01-dem-geometry-gate.md` | Changing `regions.ready` or readiness. Why there is no override, no hook, and no cache. |
 | `superpowers/plans/2026-09-24-order-plate-per-order.md` | Changing how an order's plate is planned or built. Build plan for sub-project 1 of the order pipeline. |
 | `superpowers/plans/2026-10-09-tecopa-tool-phase-1-diagnose.md` | Changing `tools/tecopa/` or `app/debug.py`. The build record of phase 1 of the `tecopa` tool: the catalog, the engine client, the launcher control, `doctor`, the MCP server. |
 | `superpowers/plans/2026-10-10-tecopa-tool-phases-2-to-4.md` | Changing a `tecopa` render, plate, order, run or studio command, the debug routes they read, or the studio's report module. The plan and build record of phases 2 to 4. |

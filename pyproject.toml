@@ -18,7 +18,6 @@ extend-exclude = [      # LEGACY, for ruff
     "app/ingest.py",
     "app/logconfig.py",
     "app/looks.py",
-    "app/main.py",
     "app/order.py",
     "app/orderfinish.py",
     "app/ordernew.py",
@@ -37,7 +36,6 @@ extend-exclude = [      # LEGACY, for ruff
     "app/relief.py",
     "app/solar.py",
     "app/timelapse.py",
-    "app/wallpaper.py",
     "marketing/build_deploy.py",
     "region_prep.py",
     "scripts/bake_playa.py",
@@ -78,6 +76,9 @@ select = [
 ]
 ignore = ["ANN401"]                 # mypy's disallow_any_* settings cover Any where it matters
 
+[tool.ruff.lint.per-file-ignores]
+"app/main.py" = ["FBT001", "FBT002"]   # a route's flag is a named form field
+
 [tool.ruff.lint.mccabe]
 max-complexity = 8
 
@@ -106,7 +107,6 @@ module = [
     "app.ingest",
     "app.logconfig",
     "app.looks",
-    "app.main",
     "app.order",
     "app.orderfinish",
     "app.ordernew",
@@ -125,7 +125,6 @@ module = [
     "app.relief",
     "app.solar",
     "app.timelapse",
-    "app.wallpaper",
 ]
 
 [[tool.mypy.overrides]]         # imported from app, and checked when they are rewritten

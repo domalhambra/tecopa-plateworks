@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 import region_prep
 from app import density, ingest, provenance, regionbuild, solar
 from app.ingest import Track
-from app.regions import Region
+from app.regions import Region, ready
 
 type Payload = tuple[bytes, str | None]
 type Source = dict[str, Any]
@@ -51,11 +51,6 @@ class Matched:
 
 
 @dataclass(frozen=True, slots=True)
-class UnreadyPlate:
-    region: Region
-
-
-@dataclass(frozen=True, slots=True)
 class NoPlate:
     status: Literal[400, 404, 422]
     detail: str
@@ -75,8 +70,8 @@ class Merged:
     waypoints_left_out: int
 
 
-type PlateChoice = Matched | UnreadyPlate | NoPlate
-type UploadOutcome = Merged | UnreadyPlate | NoPlate
+type PlateChoice = Matched | NoPlate
+type UploadOutcome = Merged | NoPlate
 
 
 # ---- marks and waypoints ----
@@ -214,9 +209,7 @@ def _pick_best(payloads: Sequence[Payload], regions: Mapping[str, Region],
     if best is None:
         return NoPlate(422, "Tracks don't fall within any available region")
     region, tracks, dropped = best
-    if not region.readiness().get("ready"):
-        return UnreadyPlate(region)
-    return Matched(region, tracks, dropped, recovered=recovered)
+    return Matched(ready(region), tracks, dropped, recovered=recovered)
 
 
 def choose_plate(payloads: Sequence[Payload], regions: Mapping[str, Region],
@@ -227,9 +220,9 @@ def choose_plate(payloads: Sequence[Payload], regions: Mapping[str, Region],
     if target is None:
         return _pick_best(payloads, regions)
     region = regions.get(target)
-    if region is None or not region.readiness().get("ready"):
-        return (NoPlate(404, f"Unknown region {target!r}") if region is None
-                else UnreadyPlate(region))
+    if region is None:
+        return NoPlate(404, f"Unknown region {target!r}")
+    ready(region)
     tracks, dropped = _parse_for(payloads, region)
     recovering = session_region_id is None and bool(region_id)
     if count_in_bounds(tracks, region) > 0 or (not tracks and not recovering):
@@ -311,7 +304,7 @@ def plan_region(payloads: Sequence[Payload], existing_ids: Iterable[str],
         "prep_ready": prep_ready,
     }
     if covered:
-        plan = region_prep.plan_build(bbox, f"EPSG:{epsg}")  # type: ignore[no-untyped-call]  # region_prep is untyped legacy
+        plan = region_prep.plan_build(bbox, f"EPSG:{epsg}")
         resp.update(resolution_m=plan["resolution_m"], grid=list(plan["grid"]),
                     grid_mpx=round(plan["grid_mpx"], 1), est_dem_mb=round(plan["est_dem_mb"], 1),
                     n_slices=plan["n_slices"], over_budget=plan["over_budget"])

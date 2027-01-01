@@ -95,7 +95,7 @@ def test_year_span_ignores_non_ascii_digits():
     assert year_span(["²⁰²⁴-06-01", "2024-06-01"]) == "2024"   # superscripts
 
 def test_download_name_is_latin1_safe_for_crafted_track_days():
-    from app.main import download_name
+    from app.delivery import name as download_name
     name = download_name(_spec(track_days=["٢٠٢٣-06-01"]))
     assert name == "tecopa_lassen_ca.png"
     name.encode("latin-1")   # what Starlette's header encoding requires
@@ -104,29 +104,29 @@ def test_download_name_is_latin1_safe_for_crafted_track_days():
 # ---- unit: download_name ----
 
 def test_download_name_edition_one_has_no_edition_suffix():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(edition=1, track_days=["2024-06-01"])
     assert download_name(s) == "tecopa_lassen_ca_2024.png"
 
 def test_download_name_edition_three_with_span():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(edition=3, track_days=["2024-06-01", "2026-07-04"])
     assert download_name(s) == "tecopa_lassen_ca_edition-3_2024-2026.png"
     # charset by construction: [a-z0-9._-] only
     assert all(c in "abcdefghijklmnopqrstuvwxyz0123456789._-" for c in download_name(s))
 
 def test_download_name_dayless_has_no_span():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(track_days=[None])
-    assert download_name(s, fmt="pdf") == "tecopa_lassen_ca.pdf"
+    assert download_name(s, ext="pdf") == "tecopa_lassen_ca.pdf"
 
 def test_download_name_does_not_repeat_the_tecopa_prefix():
     # sample-kit finding #10: the Tecopa plate's id already starts with "tecopa", so
     # the prefix doubled into "tecopa_tecopa_ca". Every other plate keeps its name.
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(region_id="tecopa_ca", crs="EPSG:32611", track_days=["2024-06-01"])
     assert download_name(s) == "tecopa_ca_2024.png"
-    from app.main import download_stem
+    from app.delivery import stem as download_stem
     assert download_stem("tecopa_ca") == "tecopa_ca"      # the wallpaper members' stem
     assert download_stem("lassen_ca") == "tecopa_lassen_ca"
     assert download_stem("tushar_beaver_ut") == "tecopa_tushar_beaver_ut"
@@ -135,11 +135,11 @@ def test_download_name_does_not_repeat_the_tecopa_prefix():
     assert download_stem("tecopah_nv") == "tecopa_tecopah_nv"
 
 def test_download_name_film_and_wallpaper_kinds():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(edition=2, track_days=["2024-06-01", "2025-06-01"])
-    assert download_name(s, kind="_film", fmt="webp") == \
+    assert download_name(s, kind="_film", ext="webp") == \
         "tecopa_lassen_ca_edition-2_2024-2025_film.webp"
-    assert download_name(s, kind="_wallpapers", fmt="zip") == \
+    assert download_name(s, kind="_wallpapers", ext="zip") == \
         "tecopa_lassen_ca_edition-2_2024-2025_wallpapers.zip"
 
 
@@ -154,7 +154,7 @@ def _region_stub(tmp_path, sources=None, write=True):
     return R()
 
 def test_credit_line_maps_the_known_datasets(tmp_path):
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [
         {"dataset": "USGS 3DEP 10 m DEM"},
         {"dataset": "USGS NHD waterbodies + network flowlines"},
@@ -166,7 +166,7 @@ def test_credit_line_maps_the_known_datasets(tmp_path):
 def test_credit_line_unrecognized_dataset_passes_through_verbatim(tmp_path):
     # the point of data-driving this: a future non-PD plate automatically carries
     # its required credit instead of relying on memory.
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [{"dataset": "USGS 3DEP 10 m DEM"},
                                 {"dataset": "Ordnance Survey OpenData (OGL v3)"}])
     assert credit_line(r) == "Terrain USGS 3DEP - Ordnance Survey OpenData (OGL v3)"
@@ -174,7 +174,7 @@ def test_credit_line_unrecognized_dataset_passes_through_verbatim(tmp_path):
 def test_credit_line_names_a_hole_filled_plate_once(tmp_path):
     # a dynamic grid whose holes were filled from the static tiles records two 3DEP
     # sources (region_prep.write_sources_manifest); the credit names 3DEP once
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [
         {"dataset": "USGS 3DEP dynamic service, 210 m"},
         {"dataset": "USGS 3DEP 30 m DEM, filling holes the dynamic service left",
@@ -186,13 +186,13 @@ def test_credit_line_names_a_hole_filled_plate_once(tmp_path):
     assert credit_line(r) == LASSEN_CREDIT
 
 def test_credit_line_missing_or_empty_sources_is_blank(tmp_path):
-    from app.main import credit_line
+    from app.credit import credit_line
     assert credit_line(_region_stub(tmp_path, write=False)) == ""   # no sources.json
     assert credit_line(_region_stub(tmp_path, sources=[])) == ""    # empty list
 
 def test_credit_line_is_always_spec_valid(tmp_path):
     # derived truth must never 422 a proof: non-ASCII drops, the length caps
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [{"dataset": "Données Québec " + "x" * 300}])
     line = credit_line(r)
     assert len(line) <= CREDIT_MAX_CHARS

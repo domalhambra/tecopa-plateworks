@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-from app import main, panels, provenance, reopen
+from app import compose, delivery, main, panels, provenance, render, reopen, session
 from tests.test_panels import set_spec
 
 REGION_DIR = "regions/lassen_ca"
@@ -38,6 +38,12 @@ def _crop(j, km_wide=56.0, ar=36 / 22):
     cw = ovw * (km_wide * 1000.0 / region_w); ch = cw / ar
     x0 = ovw * 0.5 - cw / 2; y0 = ovh * 0.5 - ch / 2
     return {"x0": x0, "y0": y0, "x1": x0 + cw, "y1": y0 + ch}
+
+
+def _asked(sid, crop, **form):
+    """The spec a proof with this form would paint."""
+    return compose.spec_from(compose.ProofForm(session_id=sid, **crop, **form), session.get(sid),
+                             main.REGIONS["lassen_ca"])
 
 
 def _proof(c, **over):
@@ -92,8 +98,8 @@ def test_the_delivery_of_a_set_is_a_zip_of_one_file_per_panel():
     spec = set_spec(2, 2.0, "tall", region_id="lassen_ca")
     manifest = provenance.build_manifest(spec, [])
     sheet = _fake_sheet(spec)
-    data = main._encode_delivery(sheet, spec, "png", manifest, 10)
-    again = main._encode_delivery(sheet, spec, "png", manifest, 10)
+    data = delivery.package(sheet, spec, "png", manifest, 10)
+    again = delivery.package(sheet, spec, "png", manifest, 10)
     assert data == again                                      # invariant 3
     z = zipfile.ZipFile(io.BytesIO(data))
     assert z.namelist() == ["tecopa_lassen_ca_1of2.png", "tecopa_lassen_ca_2of2.png"]
@@ -108,35 +114,34 @@ def test_the_delivery_of_a_set_is_a_zip_of_one_file_per_panel():
         m = provenance.extract(png)
         assert m["panel"] == {"index": k, "of": 2}
         assert m["spec"]["panels"] == 2 and m["spec"]["panel_gap_in"] == 2.0
-    assert main._delivery_name(spec, "png") == "tecopa_lassen_ca_panels.zip"
-    assert main._delivery_media(spec, "png") == "application/zip"
+    assert delivery.final_name(spec, "png") == "tecopa_lassen_ca_panels.zip"
+    assert delivery.media_type(delivery.final_name(spec, "png")) == "application/zip"
 
 
 def test_the_delivery_of_a_single_sheet_is_the_file_itself():
     spec = set_spec(2, 2.0, "tall", region_id="lassen_ca", panels=1, panel_gap_in=0.0)
     manifest = provenance.build_manifest(spec, [])
     sheet = _fake_sheet(spec)
-    assert main._encode_delivery(sheet, spec, "png", manifest, 10) == main._encode_final(
-        sheet, "png", manifest, dpi=10)
-    assert "panel" not in provenance.extract(main._encode_delivery(sheet, spec, "png", manifest, 10))
-    assert main._delivery_name(spec, "png") == "tecopa_lassen_ca.png"
-    assert main._delivery_media(spec, "pdf") == "application/pdf"
+    assert delivery.package(sheet, spec, "png", manifest, 10) == delivery.encode(sheet, "png", manifest, 10)
+    assert "panel" not in provenance.extract(delivery.package(sheet, spec, "png", manifest, 10))
+    assert delivery.final_name(spec, "png") == "tecopa_lassen_ca.png"
+    assert delivery.media_type(delivery.final_name(spec, "pdf")) == "application/pdf"
 
 
 def test_a_share_copy_of_a_set_carries_no_manifest():
     spec = set_spec(2, 0.0, "tall", region_id="lassen_ca")
-    z = zipfile.ZipFile(io.BytesIO(main._encode_delivery(_fake_sheet(spec), spec, "png", None, 10)))
+    z = zipfile.ZipFile(io.BytesIO(delivery.package(_fake_sheet(spec), spec, "png", None, 10)))
     assert all(provenance.extract(z.read(n)) is None for n in z.namelist())
 
 
 def test_a_pdf_set_is_a_zip_of_one_page_per_panel():
     spec = set_spec(3, 0.0, "wide", region_id="lassen_ca")
-    z = zipfile.ZipFile(io.BytesIO(main._encode_delivery(_fake_sheet(spec), spec, "pdf", None, 10)))
+    z = zipfile.ZipFile(io.BytesIO(delivery.package(_fake_sheet(spec), spec, "pdf", None, 10)))
     assert z.namelist() == [f"tecopa_lassen_ca_{k}of3.pdf" for k in (1, 2, 3)]
     assert all(z.read(n).startswith(b"%PDF") for n in z.namelist())
     # both formats are a zip, so the PDF one says so in its name
-    assert main._delivery_name(spec, "pdf") == "tecopa_lassen_ca_panels_pdf.zip"
-    assert main._delivery_media(spec, "pdf") == "application/zip"
+    assert delivery.final_name(spec, "pdf") == "tecopa_lassen_ca_panels_pdf.zip"
+    assert delivery.media_type(delivery.final_name(spec, "pdf")) == "application/zip"
 
 
 def _flat_raster(monkeypatch):
@@ -144,15 +149,15 @@ def _flat_raster(monkeypatch):
     around it does not pay for a render."""
     def flat(spec, dpi, region_dir, **kw):
         return Image.new("RGB", spec.pixel_size(dpi), (10, 20, 30))
-    monkeypatch.setattr(main.render, "rasterize", flat)
+    monkeypatch.setattr(render, "rasterize", flat)
 
 
 def test_the_refine_of_a_set_shows_the_gap_in_the_wall_tone(monkeypatch):
     # the sharp image replaces the draft in the studio, so it must hang the same way
     _flat_raster(monkeypatch)
     spec = set_spec(2, 2.0, "tall", region_id="lassen_ca")
-    key = main._render_refine_to_blob(spec, REGION_DIR, "test_panel_api/refine.png")
-    img = np.asarray(Image.open(main.BLOBS.path(key)).convert("RGB"))
+    png = main._preview(spec, main.REGIONS["lassen_ca"], main._refine_dpi(spec))
+    img = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
     assert main._refine_dpi(spec) == 200
     assert img.shape == (4400, 7200, 3)                      # 22 x 36 in at 200 dpi
     assert (img[:, 3400:3800] == panels.WALL_TONE).all()
@@ -164,8 +169,7 @@ def test_the_synchronous_final_of_a_set_is_the_same_zip(monkeypatch):
     c = _client()
     j = _upload(c)
     crop = _crop(j)
-    spec, _ = main._build_spec(j["session"], (crop["x0"], crop["y0"], crop["x1"], crop["y1"]),
-                               36, 22, style={"panels": 2, "panel_gap_in": 2.0})
+    spec = _asked(j["session"], crop, print_w=36, print_h=22, panels=2, panel_gap=2.0)
     main.session.update(j["session"], spec=spec)             # as a clean proof stamps it
     out = c.post("/api/final", data={"session_id": j["session"]})
     assert out.status_code == 200, out.text
@@ -204,8 +208,7 @@ def test_a_set_is_refused_by_the_film_and_wallpaper_routes():
 def test_inspect_names_the_panel_of_a_set():
     spec = set_spec(3, 2.0, "wide", region_id="lassen_ca")
     manifest = provenance.build_manifest(spec, [])
-    z = zipfile.ZipFile(io.BytesIO(main._encode_delivery(_fake_sheet(spec), spec, "png",
-                                                         manifest, 10)))
+    z = zipfile.ZipFile(io.BytesIO(delivery.package(_fake_sheet(spec), spec, "png", manifest, 10)))
     png = z.read(z.namelist()[1])
     body = _client().post("/api/reprint/inspect",
                           files={"file": ("p.png", png, "image/png")}).json()
@@ -274,8 +277,7 @@ def _stamp_a_set(c):
     way a clean proof stores it."""
     j = _upload(c)
     crop = _crop(j)
-    spec, _ = main._build_spec(j["session"], (crop["x0"], crop["y0"], crop["x1"], crop["y1"]),
-                               36, 22, style={"panels": 2, "panel_gap_in": 2.0})
+    spec = _asked(j["session"], crop, print_w=36, print_h=22, panels=2, panel_gap=2.0)
     main.session.update(j["session"], spec=spec)
     return j["session"], spec
 
@@ -285,7 +287,7 @@ def test_a_pdf_final_of_a_set_does_not_replace_the_png_one(monkeypatch):
     _flat_raster(monkeypatch)
     c = _client()
     sid, spec = _stamp_a_set(c)
-    assert main._delivery_name(spec, "png") != main._delivery_name(spec, "pdf")
+    assert delivery.final_name(spec, "png") != delivery.final_name(spec, "pdf")
     jobs = {fmt: c.post("/api/final/submit", data={"session_id": sid, "format": fmt}).json()["job"]
             for fmt in ("png", "pdf")}
     done = {fmt: _wait(c, jid) for fmt, jid in jobs.items()}
@@ -311,9 +313,8 @@ def test_a_panel_file_continues_as_the_set():
     assert r.status_code == 200, r.text
     st = main.session.get(j["session"])
     first = st["spec"]
-    manifest = main._final_manifest(first, st.get("sources", []), True, [])
-    z = zipfile.ZipFile(io.BytesIO(main._encode_delivery(_fake_sheet(first), first, "png",
-                                                         manifest, 10)))
+    manifest = delivery.Record(st.get("sources", []), [], None).manifest(first)
+    z = zipfile.ZipFile(io.BytesIO(delivery.package(_fake_sheet(first), first, "png", manifest, 10)))
     panel_two = z.read(z.namelist()[1])
     r = c.post("/api/continue", files={"file": ("two.png", panel_two, "image/png")})
     assert r.status_code == 200, r.text
@@ -756,8 +757,7 @@ def test_a_reprint_of_a_single_sheet_drops_a_stray_panel_key(monkeypatch):
     c = _client()
     j = _upload(c)
     crop = _crop(j, 40.0, 0.75)
-    spec, _ = main._build_spec(j["session"], (crop["x0"], crop["y0"], crop["x1"], crop["y1"]),
-                               6, 8)
+    spec = _asked(j["session"], crop, print_w=6, print_h=8)
     manifest = provenance.build_manifest(spec, [])
     plain = _reprint(c, manifest)
     stray = _reprint(c, {**manifest, "panel": {"index": 2, "of": 3}})
