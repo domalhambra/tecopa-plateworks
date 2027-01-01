@@ -36,7 +36,11 @@ useless for judging a poster by eye. Build the real DEM first (see "Build a new 
 2. Full suite: `.venv/bin/python -m pytest -n auto -q`. It renders real posters and
    films, about three minutes on the Mac. Run it before every push to `main`.
    GitHub Actions is off for this repo, so nothing runs it for you.
-3. Compare the failure set, not the totals. Totals move with every feature. The
+3. Lint and types: `scripts/lint.sh`, before any claim of done. Install its two tools
+   once: `.venv/bin/pip install ruff==0.17.8 mypy==2.5.0`. The rules are in
+   `pyproject.toml`. A module on its LEGACY list is not checked yet: take it off when
+   you rewrite it, and never add one.
+4. Compare the failure set, not the totals. Totals move with every feature. The
    suite has no known Mac-only failure. `test_mp4_twin_is_tagged_bt709` failed on the
    Mac until 2026-09-24. The one `imageio-ffmpeg` pin ships ffmpeg 7.1 on macOS and
    7.0.2 on Linux. From 7.1 the encoder reads colour tags from the frames, not the
@@ -47,8 +51,8 @@ useless for judging a poster by eye. Build the real DEM first (see "Build a new 
    missing DEM, so on the Mac they rendered real terrain against thresholds tuned on
    the synthetic surface. They now render from `synthetic_region()` in
    `tests/conftest.py` and pass on both hosts.
-4. Confirm any new failure against a clean checkout before chasing it. Most are the host.
-5. A test that passes only on a synthetic plate tests the host, not the code. Two went
+5. Confirm any new failure against a clean checkout before chasing it. Most are the host.
+6. A test that passes only on a synthetic plate tests the host, not the code. Two went
    red the moment a real DEM returned (commits `c81ca51`, `5c22096`), and seven more
    ran on real terrain on the Mac for weeks. Construct the condition a test needs. Do
    not inherit it from the ambient plate: use `synthetic_region("<id>")`.
