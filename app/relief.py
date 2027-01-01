@@ -764,9 +764,7 @@ def _land_cover_blend(base, tint, weight, norm):
 def base_colour(elev, elev_min, elev_max, norm=None, biome=None):
     """The sheet's UNLIT colour: the hypsometric ramp with the biome tint mixed in.
     Hoisted verbatim out of `shaded_relief`'s "color" block -- same expressions, same
-    order, so the composed sheet is bit-identical -- because an outside renderer that
-    supplies its own light (scripts/hero_plate.py drapes this over a Cycles render)
-    needs exactly this plane, and a second copy of the mix would drift from the first.
+    order, so the composed sheet is bit-identical.
 
     biome: optional (tint01, weight01) from render._biome_layers, aligned to `elev`
     -- or a function of no arguments that returns that pair, or None. The function is

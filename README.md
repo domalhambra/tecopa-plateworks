@@ -24,8 +24,8 @@ The three installs are CI's recipe (`.github/workflows/ci.yml`). The two extras 
 outside the lock on purpose, so the region-prep and MP4 tests run instead of skipping.
 To build new plates from the studio, create a second venv once:
 `python3 -m venv .venv-prep && .venv-prep/bin/pip install -r requirements-regionprep.txt`.
-Never install that stack into `.venv`. `scripts/macos/build_app.sh --install` builds the
-macOS launcher, which runs the engine from this repo's `.venv` on port 8848. The full
+Never install that stack into `.venv`. The Mac app carries its own
+engine: see Build the Mac app. The full
 recipe, and what to do when a venv dies, is in `docs/changing-things.md`.
 
 An order starts with `.venv/bin/python scripts/order.py new TP-26-001`, which copies

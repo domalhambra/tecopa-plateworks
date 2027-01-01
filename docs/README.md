@@ -72,7 +72,7 @@ notes on what changed against the spec while it ran.
 | `superpowers/plans/2026-07-27-per-role-font-seam.md` | Changing `TYPE_ROLES` or a font binding. The build record of the per-role seam. |
 | `superpowers/plans/2026-07-27-route-ink-cache.md` | Changing `ink_cache_key`. The second cache, one layer above terrain. |
 | `superpowers/plans/2026-07-27-support-restricted-composite.md` | You wonder why the ink composite is not threaded through a cache hit. Measured and declined. |
-| `superpowers/plans/2026-08-10-softlight-haze-heroplate-plan.md` | Changing `app/looks.py` or `scripts/hero_plate.py`. The seam's first two passes and the Blender CLI. |
+| `superpowers/plans/2026-08-10-softlight-haze-heroplate-plan.md` | Changing `app/looks.py`. The seam's first two passes. The Blender CLI in it was removed on 2027-01-01. |
 | `superpowers/plans/2026-08-15-real-network-demo-tracks.md` | Changing `scripts/track_network.py` or `scripts/fetch_track_network.py`. The build record of the demo-track spec. |
 | `superpowers/plans/2026-08-16-collector-register-copy-rework.md` | Editing landing copy. The final copy verbatim, plus the four dated in-place amendments it makes to `marketing.md`. |
 | `superpowers/plans/2026-09-01-dem-geometry-gate.md` | Changing `_ready_or_503` or readiness. Why there is no override, no hook, and no cache. |

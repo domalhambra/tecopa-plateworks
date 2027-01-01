@@ -1002,7 +1002,7 @@ holds each: three as text, and the Auto rule by a run of the function under node
   two single sizes re-fit the frame in place.
 - A set hides the bleed control and sends no bleed. The proof call sends `panels` and
   `panel_gap` only for a set.
-- A set stops the share kit, the film and the wall-art mockup with a message, before
+- A set stops the share kit and the film with a message, before
   anything is submitted. A new place that submits a job must decide what a set does.
 
 The final of a set downloads as one zip, and the library card of a panel file names
@@ -1114,9 +1114,6 @@ and `superpowers/specs/2026-11-05-native-mac-app-phase-2-window-orders-tooling-d
    sidebar draws on a material the capture cannot draw, so it shows blank. The Engine
    pane's doctor rows fail there, because the test host is not the app bundle.
 
-The old launcher (`scripts/macos/build_app.sh`, `guide.badwater.tecopa`) is retired by
-the app; its spec is superseded.
-
 ## Build the tecopa tool
 
 Only when the repo moves or the Swift code under `tools/tecopa/` changes.
@@ -1216,24 +1213,6 @@ A command is one `CatalogEntry`. The CLI and the MCP server both read the catalo
    tools as a literal, so change that count too.
 5. The tool holds no render logic, no coordinate math and no spec rule. It sends
    values to the engine unchanged and reports the engine's answer unchanged.
-
-## Render a hero plate
-
-Operator-only. Blender 4.2 LTS or newer is a separate install, found by `--blender`,
-`TECOPA_BLENDER`, or `PATH`. `.venv/bin/python scripts/hero_plate.py poster.png --samples 128`
-first to check the framing, then `--samples 512`. Minutes on Apple Silicon, hours on CPU.
-Cycles is a sampler, so the output is not deterministic and carries the source manifest
-unchanged.
-
-`check_supported` in `scripts/hero_plate.py` refuses three shapes of poster, because hero
-v1 renders the flat trim sheet only: a wallpaper spec, a spec with `bleed_in > 0`, and a
-spec with `oblique > 0`. Re-export the poster without bleed rather than working around it.
-It then re-asks `spec.validate` at the target dpi, before Cycles runs, so a rejected
-`--dpi` does not cost hours. The remaining flags are `--z` (vertical exaggeration), `--dpi`, `--out`, and
-`--allow-plate-mismatch`.
-
-`tests/test_hero_plate.py` judges it. Assessment:
-`superpowers/assessments/2026-08-10-blender-render-viability.md`.
 
 ## Record a decision or write a spec
 

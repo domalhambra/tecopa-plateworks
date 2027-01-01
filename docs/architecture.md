@@ -63,8 +63,7 @@ scripts/render_asset_farm.py ──▶ assets/ (gitignored) ──▶ scripts/ex
 | `app/serialize.py` | The spec to JSON and back, and a track to JSON for the debug route. `spec_from_json` drops unknown fields and defaults missing ones. | `tests/test_server_foundation.py`, `tests/test_wallpaper.py` |
 | `app/solar.py` | NOAA/Meeus solar position and the journey's summit moment, for Journey Light. | `tests/test_journey_light.py` |
 | `app/wallpaper.py` | Device and social presets, `spec_for_preset`, `SOCIAL_PPI`. | `tests/test_wallpaper.py`, `tests/test_wallpaper_api.py` |
-| `app/timelapse.py` | The film: frames, pacing, APNG, the WebP and MP4 share twins. | `tests/test_timelapse.py`, `tests/test_mockups_api.py` |
-| `app/mockups.py` | In-app mockup renders behind `/api/mockups/submit`. | `tests/test_mockups_api.py` (through the endpoint) |
+| `app/timelapse.py` | The film: frames, pacing, APNG, the WebP and MP4 share twins. | `tests/test_timelapse.py` |
 | `app/regions.py` | `discover` over `regions/`, `Region.meta()`, `Region.readiness()`. Auto-detect from track points is `_best_region` in `app/main.py`. | `tests/test_regions.py`, `tests/test_readyz.py` |
 | `app/order.py` | One order folder: `order.toml` (the title, the size, the orientation, the `gap` of a set, the `sizes` list of the preview, the photo band's end `band_side`, the wash's strength `viewshed`, and the intake's `order_number`, `returning`, `client` and `email`), the track files in `in/`, `work/state.json` and its `manual` key. `orders_root`, `cache_path`. | `tests/test_order.py` |
 | `app/orderplate.py` | Pure plate planning for an order: nestled framing, projection, `choose_grid` from 3DEP coverage, widening, curated reuse. `track_shares`, and `CoverageError` for a query of the 3DEP index that fails. | `tests/test_orderplate.py` |
@@ -111,13 +110,10 @@ scripts/render_asset_farm.py ──▶ assets/ (gitignored) ──▶ scripts/ex
 | `scripts/track_network.py` | Pure routing over the cached OSM network: graph, Dijkstra, destinations, journey composer. A plate with a story gets its pinned destinations, road cost and named drives here. | `tests/test_track_network.py` |
 | `scripts/story_config.py` | Reads `marketing/stories.toml`. A plate with no table has no story, and composes as it always did. | `tests/test_track_network.py` |
 | `scripts/fetch_track_network.py` | Overpass fetch into the gitignored cache. Network access. | `tests/test_track_network.py` covers the pure half: the bbox transposition, the tiling arithmetic, the classifier, the retry loop. The fetch itself is hand-verified. |
-| `scripts/render_mockups.py`, `scripts/render_lightsweep.py` | The object mockups and the light-sweep turntable. | `tests/test_mockups.py` |
+| `scripts/render_mockups.py` | The object mockups of the asset farm, and the height field the coin and the relief images share. | `tests/test_mockups.py` |
 | `scripts/render_model.py`, `scripts/render_coinspin.py` | The orbitable GLB plate and the coin spin. | `tests/test_coinspin.py` |
 | `scripts/export_relief.py` | The landing page's relief-viewer images: surface and height map for each coin and the hero poster, plus the wall and close-up stills. The coin uses the GLB's own crop and height field. Gated by `build_deploy.terrain_guard`. Writes `<region>/relief/`. | `tests/test_export_relief.py` |
-| `scripts/hero_plate.py`, `scripts/hero_scene.py` | The Blender hero plate CLI and the script that runs inside Blender. | `tests/test_hero_plate.py` |
-| `scripts/render_poster.py`, `scripts/make_dummy_gpx.py` | By-eye poster render and the synthetic GPX generator behind `tests/fixtures/sample.gpx`. | not covered |
 | `macos/`, `scripts/macos/build_bundle.sh`, `make_bundle_locks.sh`, `make_release.sh`, `seed_dem_cache.sh`, `archive_dems.py`, `byte_proof.sh`, `bundle_checks.py` | The Mac app, bundle id `org.plateworks.tecopa`: the XcodeGen project and the SwiftUI app (Studio in a web view, Orders, Plates, Engine, Settings), the bundle build with its own Python and engine, the hashed locks, the signed release, the DEM cache seed, the Dropbox DEM archive, and the two byte proofs. | `tests/test_bundle_checks.py`, `tests/test_bundle_locks.py`, `tests/test_seed_dem_cache.py`, `tests/test_archive_dems.py`; the app's own tests run with `xcodebuild … test`. `byte_proof.sh` is the manual end-to-end check. |
-| `scripts/macos/build_app.sh`, `TecopaPlateworksLauncher.swift`, `Info.plist.template`, `make_icon.py`, `smoke_test.sh` | The retired macOS launcher, kept until the app is installed in its place. | not covered |
 | `tools/tecopa/` | The `tecopa` tool: one Swift binary that is a command line and an MCP server. `tools/tecopa/Sources/TecopaKit/Catalog.swift` lists every operation once, and the CLI and `tecopa mcp` both call it. `tools/tecopa/Sources/TecopaKit/ScriptRunner.swift` holds the script table that decides a script's venv. `tools/tecopa/Sources/TecopaKit/Render.swift` and `tools/tecopa/Sources/TecopaKit/Reprint.swift` hold the render, reprint and continue commands: they send the caller's values to the engine unchanged and never overwrite a file. `tools/tecopa/Sources/TecopaKit/Studio.swift` reads the studio reports. `tools/tecopa/Sources/TecopaKit/Runs.swift` starts a long script detached and keeps its record, and `tools/tecopa/Sources/TecopaKit/Plates.swift` and `tools/tecopa/Sources/TecopaKit/Orders.swift` hold the plate and order commands. `Orders.swift` holds five: `order new`, which runs in the call, `order prepare`, `order preview` and `order finish` as tracked runs, and `order status`. The catalog has 36 entries. The tool has no format logic: the zip of a set is written to `--out` unchanged. | `swift test --package-path tools/tecopa`, Mac only. `tools/tecopa/smoke_test.sh` is the manual end-to-end check. |
 | `marketing/build_deploy.py` | `terrain_guard` alone: refuses any region whose images were rendered from synthetic or unrecorded terrain. `scripts/export_relief.py` runs it per region. The name is kept from the retired Netlify builder (tag `landing-final-2026-09-26`). | `tests/test_terrain_provenance.py`, `tests/test_export_relief.py` |
 | `tests/conftest.py` | Synthetic DEM hydration, per-worker stores, the central `slow` classification. | none. It is the harness itself. |
@@ -163,7 +159,6 @@ scripts/render_asset_farm.py ──▶ assets/ (gitignored) ──▶ scripts/ex
 | `TECOPA_LOG_LEVEL`, `TECOPA_LOG_FORMAT` | `app/logconfig.py` | Logging. |
 | `TECOPA_DEBUG` | `app/debug.py`, `app/main.py` | `1` includes the debug routes. Any other value, and unset, leaves them out. The launcher sets it. `tests/conftest.py` removes it. |
 | `TECOPA_REPO` | `tools/tecopa/Sources/TecopaKit/RepoLocator.swift` | The repo path for the `tecopa` tool, after `--repo` and before the path baked at build time. |
-| `TECOPA_BLENDER` | `scripts/hero_plate.py` | The Blender binary, when not on `PATH`. |
 | `TECOPA_COIN_FRAMES`, `TECOPA_MOCKUP_FRAMES` | `scripts/render_asset_farm.py`, `scripts/render_coinspin.py`, `scripts/render_mockups.py` | Frame counts for the social assets. |
 | `NETLIFY_AUTH_TOKEN` | the manual deploy | Read from `~/.config/netlify/token`. See `../marketing/DEPLOY.md`. |
 
@@ -179,7 +174,7 @@ the preview before any build.
 
 | Surface | How |
 |---|---|
-| The studio | `uvicorn app.main:app --reload` on port 8000 for development. The macOS launcher runs the engine from this repo's `.venv` on port 8848 and logs to `~/Library/Logs/TecopaPlateworks.log`. Build it with `scripts/macos/build_app.sh --install`. A `git pull` updates it with no rebuild. |
+| The studio | `uvicorn app.main:app --reload` on port 8000 for development. The Mac app runs its own bundled engine on port 8848 and logs to `~/Library/Logs/TecopaPlateworks.log`. |
 | The `tecopa` tool | `tools/tecopa/build.sh --install` builds the release binary and copies it to `~/.local/bin/tecopa`, with this repo's path baked in. Register it in Claude Code at user scope as the MCP server `tecopa`. `tools/tecopa/register_desktop.sh` registers it in the Claude desktop app, with the app quit. Rebuild after the repo moves or the Swift code changes. |
 | Plates | Five committed under `regions/`: `lassen_ca`, `susanville_reno`, `elko_bonneville`, `rifle_aspen`, `tushar_beaver_ut`. Each `dem.tif` is gitignored and rebuilt with `region_prep.py`. Packing and publishing plates has never run. |
 | The landing page | Pages on www.plateworks.org since 2026-09-26: `/tecopa/`, `/tecopa-build/` and `/tecopa-privacy-policy/`, built by the blog folder's ghost-tecopa-pages script in the Ghost era and held in plateworks-site since 2026-10-13. `tecopa.plateworks.org` is a Cloudflare 301 to `/tecopa/` with the path kept. The Netlify site `tecopa-plateworks` still holds the last deploy as the rollback: delete the Cloudflare rule to serve it again. |
@@ -195,7 +190,6 @@ the preview before any build.
 - The studio has no JS runner. `tests/test_static_registry.py` checks `controls.js`, the HTML and the report module `debug.js` as text. Everything else is a browser drive.
 - The panel-set tests that render are slow: all of `tests/test_panel_render.py` and `tests/test_orderpreview_render.py`, one test of `tests/test_panel_api.py`, which renders a final of 71 megapixels twice, and `tests/test_render_memory.py`, which measures the live bytes of a final. No test of a set or of the preview reads the network: the preview's tests use stub subprocesses.
 - `.venv/bin/python scripts/verify_regions.py` reports every plate's hash and geometry state. Run it after any pull that touched `regions/`. Outside `.venv` the render stack is absent and the geometry row degrades to `skip`.
-- `scripts/macos/smoke_test.sh` drives the launcher end to end and needs a human for two macOS prompts.
 - `swift test --package-path tools/tecopa` runs the tool's tests with no engine and no network. `tools/tecopa/smoke_test.sh` drives the real launcher and needs port 8848 free and the real `lassen_ca` DEM. Its panel-set block renders two finals of 71 megapixels each, so allow about ten minutes. Neither runs in CI.
 - The published pages are gated by `tests/test_marketing_page.py` (the Collector register, the prices, the privacy claims), run with `-m live`, and the relief images by the terrain guard in `../marketing/build_deploy.py`.
 
@@ -205,7 +199,6 @@ the preview before any build.
 |---|---|---|
 | USGS 3DEP, NHD, NLCD, GNIS | `region_prep.py`, `scripts/build_labels.py`, `scripts/bake_playa.py` | All U.S. federal public domain. A non-federal source is a hard gate. |
 | OpenStreetMap via Overpass | `scripts/fetch_track_network.py` | ODbL. Lives only in the gitignored cache, never in a plate. Attributed on the landing page. |
-| Blender 4.2 LTS or newer | `scripts/hero_plate.py` | A separate install. Operator-only. |
 | `00_Resources/typography-standards.md` | the type roles | The MB Type slate the role seam was built to ship. The faces themselves never enter this repo. |
 | `00_Resources/voice-principles.md` | customer-facing copy | Layered under the Collector profile spec. |
 | `00_Resources/documentation-standard.md` | this folder | The shape of these docs. |

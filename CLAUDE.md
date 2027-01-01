@@ -31,7 +31,6 @@ Unnamed sections below are in `docs/changing-things.md`.
 | The demo journeys | `docs/superpowers/specs/2026-08-15-real-network-demo-tracks-design.md` (amended 2026-11-01) |
 | The Mac app, `macos/` | `docs/superpowers/specs/2026-11-05-native-mac-app-phase-1-bundled-engine-design.md`, then Build the Mac app |
 | The `tecopa` tool, `app/debug.py` | `docs/superpowers/specs/2026-10-09-tecopa-cli-and-mcp-design.md`, then Build the tecopa tool |
-| Blender | Render a hero plate |
 | A past decision | `docs/decisions.md` |
 | Machine state, a trap a session hit | `docs/superpowers/handoffs/2026-08-16-collector-register-and-terrain-guard.md`, then `git log` |
 | How this repo is documented | `docs/superpowers/specs/2026-09-08-documentation-layout-design.md` |

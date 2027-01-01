@@ -281,11 +281,10 @@ def test_a_restored_set_keeps_the_crop_the_engine_returns():
 
 
 def test_a_set_stops_each_job_it_cannot_have_before_anything_is_submitted():
-    """The engine has no wallpaper bundle, no film and no mockup of a set. The share kit
+    """The engine has no wallpaper bundle and no film of a set. The share kit
     queued the 71 megapixel poster final first and was refused after it. Each of these
     stops for a set before its first request and before it disables its control."""
     for module, name, first in (("social.js", "buildKit", "proof.hasFreshProof()"),
-                                ("social.js", "stageMockups", ".disabled = true"),
                                 ("films.js", "renderTimelapse", "tlInFlight = true")):
         body = _function_body(module, name)
         assert SET_GUARD in body, f"{name} has no stop for a set"
@@ -303,7 +302,7 @@ def test_a_set_stops_each_job_it_cannot_have_before_anything_is_submitted():
         n = len(re.findall(r"\bapi\.submit\w+\(state\.session\b", path.read_text(encoding="utf-8")))
         if n:
             found[path.name] = n
-    assert found == {"films.js": 1, "proof.js": 2, "social.js": 4}, found
+    assert found == {"films.js": 1, "proof.js": 2, "social.js": 3}, found
 
 
 def test_the_save_file_note_has_its_own_sentence_for_a_set_as_pdf():

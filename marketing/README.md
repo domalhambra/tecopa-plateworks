@@ -25,16 +25,15 @@ smoke test of the engine's own outputs. The social-preview suite is share-class 
 none of that path: the mockups and the GLB restage an already-rendered final's pixels, and the
 light-sweep re-renders but carries no manifest (see below).
 
-## The social-preview suite (three tiers, one goal)
+## The social-preview suite (two tiers, one goal)
 
 A composition that reads as a **physical, three-dimensional object** everywhere it's seen.
 The artwork pixels in every asset are the engine's own final — these scripts only stage them.
 
 | Tier | Asset | The job |
 |---|---|---|
-| 1 — Light-sweep (`lightsweep.mp4`, `scripts/render_lightsweep.py`) | the sun walks the azimuth circle; only the land relights | the "this map is 3D" wow — Reels/feed, plate drops |
-| 2 — Object mockups (`mockup_*.jpg/.mp4`, `scripts/render_mockups.py`) | the embossed Plate and the matted Frame on a gallery wall; the MP4s ink the journeys while the object subtly yaws | the "physical product" shot — feed grid, Stories, per-order share kits (works on ANY final PNG, no region data) |
-| 3 — Orbitable plate (`mockup_plate.glb`, `scripts/render_model.py`) | a real GLB (relief-displaced disc, poster texture) embedded on the landing page via the vendored `<model-viewer>` (`vendor/`) | the click-through payoff — "spin your plate" |
+| 1 — Object mockups (`mockup_*.jpg/.mp4`, `scripts/render_mockups.py`) | the embossed Plate and the matted Frame on a gallery wall; the MP4s ink the journeys while the object subtly yaws | the "physical product" shot — feed grid, Stories, per-order share kits (works on ANY final PNG, no region data) |
+| 2 — Orbitable plate (`mockup_plate.glb`, `scripts/render_model.py`) | a real GLB (relief-displaced disc, poster texture) embedded on the landing page via the vendored `<model-viewer>` (`vendor/`) | the click-through payoff — "spin your plate" |
 
-All three are share-class assets: deterministic, lossy where lossy, and never carrying a
+Both are share-class assets: deterministic, lossy where lossy, and never carrying a
 manifest — exactly the film-twin posture.

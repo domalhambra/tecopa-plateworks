@@ -30,7 +30,9 @@ def test_docs_are_indexed_and_every_quoted_path_exists():
             "docs/decisions.md",
         ],
         known_absent=(
-            "app/store.py",              # removed 2027-01-01; the old decision row names it
+            # removed 2027-01-01; old decision rows name them
+            "app/store.py", "scripts/hero_plate.py", "scripts/stripe_probe_dynamic.py",
+            "scripts/macos/build_app.sh", "scripts/macos/Info.plist.template",
             # docs_check's own default excuses SESSION_LOG.md, the Notion-offline
             # fallback. This repo has one and it is tracked, so it is left out here:
             # excusing it would hide a real deletion later.

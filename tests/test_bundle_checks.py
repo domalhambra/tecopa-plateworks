@@ -23,7 +23,7 @@ def _write(p: Path, data: bytes = b"x") -> Path:
 def test_engine_paths_are_the_spec_list():
     assert bc.ENGINE_PATHS == ("app", "config", "region_prep.py", "scripts/order.py",
                                "scripts/build_labels.py", "scripts/dem_coverage.py",
-                               "scripts/bake_playa.py", "scripts/render_mockups.py",
+                               "scripts/bake_playa.py",
                                "scripts/verify_regions.py", "scripts/pack_region.py")
 
 

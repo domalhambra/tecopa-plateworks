@@ -225,22 +225,6 @@ export async function reprint(file, { format = 'png', embedSpec = true } = {}) {
   return { blob: await res.blob(), filename };
 }
 
-// Wall-art mockups: stage a finished poster (or film) as photographed objects (the
-// embossed Plate, the matted Frame) for social. Stateless — send the final's bytes.
-// Returns { job } (poll like any render); the result is one zip of JPEGs/MP4s.
-export async function submitMockups(file, { variants = 'plate,frame',
-                                            sizes = '1080x1080,1080x1350',
-                                            video = false, caption = true } = {}) {
-  const fd = new FormData();
-  fd.append('file', file);
-  fd.append('variants', variants);
-  fd.append('sizes', sizes);
-  fd.append('video', video ? 'true' : 'false');
-  fd.append('caption', caption ? 'true' : 'false');
-  const res = await fetch('/api/mockups/submit', { method: 'POST', body: fd });
-  return asJson(res);   // { job }
-}
-
 export async function jobStatus(jid) {
   const res = await fetch(`/api/jobs/${jid}`);
   return asJson(res);   // { state, error, result? }

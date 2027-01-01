@@ -453,7 +453,7 @@ def test_a_failing_render_is_not_cached():
 
 
 def test_an_overridden_cfg_is_part_of_the_key():
-    """rasterize takes cfg as an OVERRIDE -- scripts/render_lightsweep.py renders a
+    """rasterize takes cfg as an OVERRIDE -- a caller can render a
     turntable as {**cfg, "light_azimuth": az}, same spec and dpi and plate every frame.
     If cfg were outside the key, that whole sweep would collapse onto one cached
     terrain."""

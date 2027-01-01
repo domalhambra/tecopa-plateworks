@@ -336,26 +336,6 @@ def test_a_panel_file_continues_as_the_set():
     assert max(abs(p - q) for p, q in zip(first.crop, second.crop)) < 1e-3
 
 
-def test_one_panel_of_a_set_makes_a_mockup_of_that_panel():
-    # the mockup route reads the pixels of the file it gets and nothing else of the
-    # set, so a panel file is staged as the one sheet it is. The zip is not a PNG.
-    spec = set_spec(2, 2.0, "tall", region_id="lassen_ca", title_text="Set")
-    data = main._encode_delivery(_fake_sheet(spec, 20), spec, "png",
-                                 provenance.build_manifest(spec, []), 20)
-    z = zipfile.ZipFile(io.BytesIO(data))
-    c = _client()
-    r = c.post("/api/mockups/submit",
-               files={"file": ("two.png", z.read(z.namelist()[1]), "image/png")},
-               data={"variants": "frame", "sizes": "540x540"})
-    assert r.status_code == 200, r.text
-    s = _wait(c, r.json()["job"])
-    assert s["state"] == "done", s
-    out = zipfile.ZipFile(io.BytesIO(c.get(s["result"]).content))
-    assert out.namelist() == ["mockup_frame_540x540.jpg"]
-    whole = c.post("/api/mockups/submit", files={"file": ("set.zip", data, "application/zip")})
-    assert whole.status_code == 422 and "not a PNG" in whole.json()["detail"]
-
-
 # ---- /api/reprint/inspect builds no spec, so it types every field it reports ----
 # The manifest of an uploaded file is untrusted. /api/reprint and /api/continue send it
 # through provenance.spec_from_manifest and answer 422. Inspect is the one route that

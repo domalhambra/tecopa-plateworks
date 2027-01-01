@@ -614,16 +614,6 @@ def test_water_paints_after_the_finish_stage(tmp_path, monkeypatch):
     assert order == ["wash", "hydro"]
 
 
-def test_a_terrain_override_never_reads_the_mask(tmp_path, sweeps):
-    region_dir, cfg = _plate(tmp_path, _tower())
-    spec = _spec([_mark(150, 300)])
-    _elev, _res, shape = render.terrain_window(spec, 96, region_dir, cfg)
-    override = np.full(shape + (3,), 128, dtype=np.uint8)
-    render.rasterize(spec, dpi=96, region_dir=region_dir, cfg=cfg, hydro=NO_WATER,
-                     terrain_override=override)
-    assert not sweeps
-
-
 def test_the_wash_paints_under_high_relief_and_a_bleed(tmp_path):
     """The window the pass samples is the padded one, whatever pads it: the south band of
     the plan-oblique shear, and the sheet a bleed grows."""

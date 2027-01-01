@@ -28,7 +28,6 @@ export function buildSocial() {
   if (!proof.hasFreshProof()) {
     preview.innerHTML = '<div class="home-head"><h1 id="h-social" tabindex="-1">Social studio</h1><p class="lede">The formats preview your live poster — render a proof to see them. The caption helper and privacy switch on the right already work.</p></div>';
     const kb = $('kitBuild'); if (kb) { kb.disabled = true; kb.title = 'Render a proof first — the kit renders the accepted composition.'; }
-    const mb = $('mockBuild'); if (mb) { mb.disabled = true; mb.title = 'Render a proof first.'; }
     return;
   }
   renderGallery(preview);
@@ -136,46 +135,6 @@ function renderPanel(panel) {
   renderKitList();
   $('kitBuild').onclick = buildKit;
   syncKit();
-
-  // wall-art mockups
-  const mockGroup = document.createElement('section');
-  mockGroup.className = 'insp-group';
-  mockGroup.innerHTML =
-    `<div class="insp-head"><span class="insp-title">Stage on the wall</span></div>` +
-    `<p class="insp-note" style="margin-bottom:8px">Photograph the poster as a physical object — an embossed plate and a matted frame on a gallery wall — for a scroll-stopping feed post.</p>` +
-    `<button class="ghost" id="mockBuild" type="button">Stage as wall art</button>`;
-  panel.appendChild(mockGroup);
-  $('mockBuild').onclick = stageMockups;
-}
-
-async function stageMockups() {
-  // The staging takes one poster PNG. The final of a set is a zip of panel files, so
-  // a set stops here, before a final is rendered or sent.
-  if (state.output !== 'wallpaper' && state.panels > 1) {
-    toast('A set has no wall-art mockup yet. Choose one sheet for a mockup.', 'info');
-    return;
-  }
-  const btn = $('mockBuild'); if (btn) btn.disabled = true;
-  toast('Rendering a poster to stage…', 'working');
-  try {
-    let blob;
-    // only a PNG final is reused as the poster: a set's zip (or a PDF) is not an image
-    if (state.lastFinal && state.lastFinal.fmt === 'png') {
-      blob = await api.fetchBlob(state.lastFinal.url);
-    } else {
-      // no accepted final yet — render one first (reprintable, for the caption placard)
-      const { job } = await api.submitFinal(state.session, 'png', state.embedSpec);
-      const url = await jobs.track(job, { kind: 'final', label: 'Poster for mockup', group: 'Wall art', runningMsg: 'Rendering poster…' });
-      if (!url) { if (btn) btn.disabled = false; return; }
-      blob = await api.fetchBlob(url);
-    }
-    const file = new File([blob], 'poster.png', { type: 'image/png' });
-    const { job } = await api.submitMockups(file, { variants: 'plate,frame', sizes: '1080x1080,1080x1350' });
-    jobs.track(job, { kind: 'mockup', label: 'Wall-art mockups', group: 'Wall art', runningMsg: 'Staging on the wall…' });
-    toast('Staging wall-art mockups — see Exports.', 'ok');
-    hooksGoExports();
-  } catch (e) { toast('Mockups failed: ' + e.message, 'error'); }
-  if (btn) btn.disabled = false;
 }
 
 function reflectPrivacyNote() {
