@@ -4,7 +4,8 @@ from dataclasses import replace
 import numpy as np
 from PIL import Image, ImageDraw
 
-from app import panels, render
+from app import fonts, furniture, panels, render
+from app.canvas import Box, Canvas
 from app.spec import CompositionSpec
 
 
@@ -57,7 +58,7 @@ def test_a_marker_label_stays_inside_its_panel():
     lo, hi = panels.span_px_at(spec, 600, dpi, w)            # an anchor in panel 1
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(img, "RGBA")
-    render._draw_label(d, "A long marker label", hi - 20, h // 2, render._font(14),
+    render._draw_label(d, "A long marker label", hi - 20, h // 2, fonts.font(14),
                        w, h, x_lo=lo, x_hi=hi)
     xs = np.nonzero(np.asarray(img)[..., 3])[1]
     assert xs.min() >= lo and xs.max() < hi
@@ -71,7 +72,7 @@ def test_a_marker_label_in_a_later_panel_does_not_start_before_it():
     assert lo > 0
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     render._draw_label(ImageDraw.Draw(img, "RGBA"), "Camp", lo - 30, h // 2,
-                       render._font(14), w, h, x_lo=lo, x_hi=hi)
+                       fonts.font(14), w, h, x_lo=lo, x_hi=hi)
     xs = np.nonzero(np.asarray(img)[..., 3])[1]
     assert xs.min() >= lo and xs.max() < hi
 
@@ -80,8 +81,8 @@ def test_a_marker_label_on_a_single_sheet_is_placed_as_before():
     w, h = 400, 200
     a = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     b = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    render._draw_label(ImageDraw.Draw(a, "RGBA"), "Camp", 380, 100, render._font(14), w, h)
-    render._draw_label(ImageDraw.Draw(b, "RGBA"), "Camp", 380, 100, render._font(14), w, h,
+    render._draw_label(ImageDraw.Draw(a, "RGBA"), "Camp", 380, 100, fonts.font(14), w, h)
+    render._draw_label(ImageDraw.Draw(b, "RGBA"), "Camp", 380, 100, fonts.font(14), w, h,
                        x_lo=0, x_hi=w)
     assert np.array_equal(np.asarray(a), np.asarray(b))
 
@@ -231,7 +232,7 @@ def test_a_set_sizes_its_furniture_as_one_panel_does():
     single = _set(3, 2.0, panels=1, panel_gap_in=0.0, print_w_in=17, print_h_in=22,
                   crop=(0.0, 0.0, 17000.0, 22000.0))
     for n, shape in ((2, "wide"), (3, "wide"), (2, "tall"), (3, "tall")):
-        assert render._furniture_scale(_set(n, 4.0, shape)) == render._furniture_scale(single)
+        assert furniture.scale(_set(n, 4.0, shape)) == furniture.scale(single)
 
 
 def test_nothing_is_painted_in_a_gap_strip():
@@ -246,10 +247,9 @@ def test_each_panel_has_its_own_keyline_and_mark():
     spec = _set(3, 2.0)
     dpi = 40
     painted = _overlays(spec, dpi)
-    inset = round(render.KEYLINE_INSET_IN * dpi)
-    d = ImageDraw.Draw(Image.new("RGBA", spec.pixel_size(dpi)))
-    frames = panels.panel_rects_px(spec, dpi)
-    marks = render._panel_mark_rects(spec, d, frames, dpi)
+    inset = round(furniture.KEYLINE_INSET_IN * dpi)
+    frames = [Box(*r) for r in panels.panel_rects_px(spec, dpi)]
+    marks = [m.box for m in furniture.panel_marks(spec, Canvas.of(spec, dpi), frames)]
     assert len(marks) == 3
     for (x0, y0, x1, y1), (mx0, my0, mx1, my1) in zip(frames, marks):
         assert painted[y0 + inset, x0 + inset:x1 - inset].all()          # the top keyline
@@ -263,9 +263,8 @@ def test_the_title_block_is_inside_panel_one():
     spec = _set(3, 2.0, keyline=False)
     dpi = 40
     painted = _overlays(spec, dpi)
-    frames = panels.panel_rects_px(spec, dpi)
-    d = ImageDraw.Draw(Image.new("RGBA", spec.pixel_size(dpi)))
-    marks = render._panel_mark_rects(spec, d, frames, dpi)
+    frames = [Box(*r) for r in panels.panel_rects_px(spec, dpi)]
+    marks = [m.box for m in furniture.panel_marks(spec, Canvas.of(spec, dpi), frames)]
     for (x0, y0, x1, y1), (mx0, my0, mx1, my1) in list(zip(frames, marks))[1:]:
         outside_mark = painted[y0:y1, x0:x1].copy()
         outside_mark[my0 - y0:my1 - y0, mx0 - x0:mx1 - x0] = False
@@ -277,8 +276,8 @@ def test_the_title_block_is_inside_panel_one():
 def test_each_panel_mark_is_a_label_keepout():
     spec = _set(2, 0.0, "tall")
     dpi = 40
-    d = ImageDraw.Draw(Image.new("RGBA", spec.pixel_size(dpi)))
-    marks = render._panel_mark_rects(spec, d, panels.panel_rects_px(spec, dpi), dpi)
+    frames = [Box(*r) for r in panels.panel_rects_px(spec, dpi)]
+    marks = [m.box for m in furniture.panel_marks(spec, Canvas.of(spec, dpi), frames)]
     rects = _keepout(spec, dpi)
     assert all(m in rects for m in marks)
 
@@ -303,19 +302,19 @@ def test_the_elevation_strip_of_a_set_is_in_panel_one_and_in_the_keepout():
     dpi = 40
     climb = (np.linspace(0.0, 9000.0, 50), np.linspace(1000.0, 2000.0, 50))
     painted = _overlays(spec, dpi, profile=climb)
-    d = ImageDraw.Draw(Image.new("RGBA", spec.pixel_size(dpi)))
-    frames = panels.panel_rects_px(spec, dpi)
-    strip = render._profile_rect(spec, d, frames[0], dpi)
+    canvas = Canvas.of(spec, dpi)
+    frames = [Box(*r) for r in panels.panel_rects_px(spec, dpi)]
+    corner = furniture.stack(spec, canvas, frames[0])
+    strip = furniture.profile_rect(spec, canvas, frames[0], corner)
     assert strip in _keepout(spec, dpi)                  # the painter's box is the keep-out's
     sx0, sy0, sx1, sy1 = strip
     assert painted[(sy0 + sy1) // 2, sx0:sx1].all()       # the strip is drawn, edge to edge
     assert painted[sy0:sy1, (sx0 + sx1) // 2].all()
     x0, y0, x1, y1 = frames[0]
     assert x0 <= sx0 and sx1 < x1 and y0 <= sy0 and sy1 < y1
-    stack = render._furniture_stack_rects(spec, d, x0, y1, dpi)
-    assert all(r in _keepout(spec, dpi) and r[2] <= x1 for r in stack)   # title and compass too
+    assert all(r in _keepout(spec, dpi) and r[2] <= x1 for r in corner.boxes)
     px0, py0, px1, py1 = frames[1]
-    mx0, my0, mx1, my1 = render._panel_mark_rects(spec, d, frames, dpi)[1]
+    mx0, my0, mx1, my1 = furniture.panel_marks(spec, canvas, frames)[1].box
     rest = painted[py0:py1, px0:px1].copy()
     rest[my0 - py0:my1 - py0, mx0 - px0:mx1 - px0] = False
     assert not rest.any()                                # panel 2 has its mark and no strip
@@ -335,15 +334,15 @@ def test_each_mark_names_its_own_panel(monkeypatch):
         spec = _set(n, 2.0, shape)
         dpi = 40
         w, h = spec.pixel_size(dpi)
-        frames = panels.panel_rects_px(spec, dpi)
-        out = render._draw_panel_marks(Image.new("RGBA", (w, h), (128, 128, 128, 255)),
-                                       spec, frames, dpi)
+        frames = [Box(*r) for r in panels.panel_rects_px(spec, dpi)]
+        marks = furniture.panel_marks(spec, Canvas.of(spec, dpi), frames)
+        out = furniture.draw_panel_marks(Image.new("RGBA", (w, h), (128, 128, 128, 255)), marks)
         assert [text for _, text in drawn] == [f"{k} / {n}" for k in range(1, n + 1)]
         for (x, _), (x0, y0, x1, y1) in zip(drawn, frames):
             assert x0 < x < x1                       # each text is in its own panel
         rgb = np.asarray(out)[..., :3].astype(int)
-        d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-        for mx0, my0, mx1, my1 in render._panel_mark_rects(spec, d, frames, dpi):
+        for m in marks:
+            mx0, my0, mx1, my1 = m.box
             plate = rgb[my0:my1, mx0:mx1].sum(axis=2)
             assert plate.max() - plate.min() > 150   # dark text on the cream plate, not a blank
 

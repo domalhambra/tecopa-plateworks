@@ -212,13 +212,14 @@ def test_polyline_projection_matches_the_per_vertex_form():
 # --------------------------------------------------------------------------
 
 def test_font_cache_returns_one_instance_per_thread_and_size():
-    a = render._font(24)
-    assert render._font(24) is a
-    assert render._font(25) is not a
+    from app import fonts
+    a = fonts.font(24)
+    assert fonts.font(24) is a
+    assert fonts.font(25) is not a
     out = {}
 
     def other():
-        out["font"] = render._font(24)
+        out["font"] = fonts.font(24)
 
     import threading
     t = threading.Thread(target=other)
@@ -230,9 +231,10 @@ def test_font_cache_returns_one_instance_per_thread_and_size():
 
 
 def test_font_cache_follows_the_env_override(monkeypatch):
-    plain = render._font(30)
+    from app import fonts
+    plain = fonts.font(30)
     monkeypatch.setenv("TECOPA_FONT", "DejaVuSans.ttf")
-    assert render._font(30) is not plain
+    assert fonts.font(30) is not plain
 
 
 # --------------------------------------------------------------------------

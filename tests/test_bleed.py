@@ -154,13 +154,16 @@ def _blank(w, h):
 
 
 def test_keyline_measures_from_the_trim_box():
+    from app import furniture
+    from app.canvas import Box, Canvas
     w, h, b = 900, 1200, 12                      # 12 px of bleed on a fake canvas
     dpi = 96
-    plain = np.asarray(render._draw_keyline(_blank(w, h), w, h, dpi))
-    inset = round(render.KEYLINE_INSET_IN * dpi)
-    shifted = np.asarray(render._draw_keyline(
-        _blank(w + 2 * b, h + 2 * b), w + 2 * b, h + 2 * b, dpi,
-        trim=(b, b, w + b, h + b)))
+    c0 = Canvas((0.0, 0.0, 1.0, 1.0), w, h, dpi)
+    plain = np.asarray(furniture.draw_keyline(_blank(w, h), c0, c0.box))
+    inset = round(furniture.KEYLINE_INSET_IN * dpi)
+    c1 = Canvas((0.0, 0.0, 1.0, 1.0), w + 2 * b, h + 2 * b, dpi)
+    shifted = np.asarray(furniture.draw_keyline(
+        _blank(w + 2 * b, h + 2 * b), c1, Box(b, b, w + b, h + b)))
     # the same keyline, translated by exactly the bleed: trim-relative furniture
     assert np.array_equal(plain[inset:inset + 3, inset:inset + 3],
                           shifted[b + inset:b + inset + 3, b + inset:b + inset + 3])
@@ -170,10 +173,11 @@ def test_full_bleed_render_keeps_furniture_off_the_bleed_band():
     """End to end: on a bleed render, the outer band (everything past the trim box)
     contains terrain only -- no keyline ink. The keyline is the darkest furniture;
     assert the band is free of its ink color while the trim ring contains it."""
+    from app import furniture
     s = _spec(bleed_in=0.125, title_text="LASSEN TRAVERSE", profile=True)
     img = np.asarray(render.rasterize(s, 96, REGION_DIR).convert("RGB"))
     bpx = round(0.125 * 96)
-    kl = round(render.KEYLINE_INSET_IN * 96)
+    kl = round(furniture.KEYLINE_INSET_IN * 96)
     ink = np.array(render.TERMINUS_INK)
 
     def has_ink(region):

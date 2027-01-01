@@ -89,8 +89,8 @@ def size_label(page=None, pages=None) -> str:
 
 
 def _font(pt, role="body"):
-    from app import render       # the engine's own font chain; no font is in the repo
-    return render._font(max(8, _pt(pt)), role)
+    from app import fonts        # the engine's own font chain; no font is in the repo
+    return fonts.font(max(8, _pt(pt)), role)
 
 
 def _width(text, font, track=0.0) -> float:

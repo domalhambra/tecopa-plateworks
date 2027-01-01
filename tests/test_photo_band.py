@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from app import panels, render
+from app import fonts as font_mod, furniture, panels, render
+from app.canvas import Canvas
 from app.spec import CompositionSpec
 from tests.conftest import synthetic_region
 
@@ -84,7 +85,7 @@ def test_band_draws_numbered_boxes_across_the_top(tmp_path, monkeypatch):
     out = _overlays(spec, dpi)
     w, h = spec.pixel_size(dpi)
     band_px = render.band_height_in(spec) * dpi
-    inset = render.KEYLINE_INSET_IN * dpi
+    inset = furniture.KEYLINE_INSET_IN * dpi
     boxes = _boxes(out, 3)
     side = round(spec.photo_box_in * dpi)
     for x0, y0, x1, y1 in boxes:
@@ -108,7 +109,7 @@ def test_band_height_is_physical_and_holds_the_band(tmp_path):
     assert render.BAND_PAD_IN == 0.25
     # no dpi in it: the same inches at a proof and at a final
     for dpi in (20, 40):
-        rect = [r for r in _keepout(spec, dpi) if r[1] == round(render.KEYLINE_INSET_IN * dpi)]
+        rect = [r for r in _keepout(spec, dpi) if r[1] == round(furniture.KEYLINE_INSET_IN * dpi)]
         assert rect, dpi                                        # the band is a label keep-out
         assert rect[0][3] - rect[0][1] == pytest.approx(render.band_height_in(spec) * dpi, abs=1)
 
@@ -122,29 +123,29 @@ def test_a_crowded_band_shrinks_its_boxes_to_one_row(tmp_path):
     assert len({b[1] for b in boxes}) == 1
     for a, b in zip(boxes, boxes[1:]):
         assert a[2] < b[0]                                     # no two boxes touch
-    assert boxes[-1][2] < w - render.KEYLINE_INSET_IN * dpi
+    assert boxes[-1][2] < w - furniture.KEYLINE_INSET_IN * dpi
 
 
 def test_a_bottom_band_moves_the_furniture_to_the_upper_left(tmp_path):
     dpi = 30
     spec = _band(tmp_path, 3, "bottom", compass=True, profile=True)
     w, h = spec.pixel_size(dpi)
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-    stack = render._furniture_stack_rects(spec, d, 0, h, dpi, ty0=0)
-    m = render._title_block_metrics(spec, d, dpi)
-    title = [r for r in stack if r[2] - r[0] >= m["bw"]][0]
+    canvas = Canvas.of(spec, dpi)
+    corner = furniture.stack(spec, canvas, canvas.box)
+    stack = corner.boxes
+    title = [r for r in stack if r[2] - r[0] >= corner.cartouche.box.width][0]
     assert title[3] < h / 3 and title[0] == 0                   # top third, left edge
     assert all(r[3] < h / 2 for r in stack)                     # the compass too
     rects = _keepout(spec, dpi)
     assert all(r in rects for r in stack)                       # labels avoid its new place
-    strip = render._profile_rect(spec, d, (0, 0, w, h), dpi)
+    strip = furniture.profile_rect(spec, canvas, canvas.box, corner)
     assert strip in rects and strip[1] >= max(r[3] for r in stack)   # the strip under it
     assert strip[3] < h / 2
     out = _overlays(spec, dpi)
     painted = np.any(out[..., :3] != 128, axis=2)
     tx0, ty0, tx1, ty1 = title
     assert painted[ty0:ty1, tx0:tx1].any()                      # the cartouche is drawn there
-    inset = round(render.KEYLINE_INSET_IN * dpi)
+    inset = round(furniture.KEYLINE_INSET_IN * dpi)
     for x0, y0, x1, y1 in _boxes(out, 3):
         assert y0 > h - inset - render.band_height_in(spec) * dpi   # the band at the bottom
     # the lower left is free of furniture down to the band (the spots' marks sit on
@@ -158,14 +159,14 @@ def test_a_top_band_or_no_band_leaves_the_furniture_where_it_is(tmp_path):
     dpi = 30
     plain = _sheet([], compass=True, profile=True)
     top = _band(tmp_path, 3, "top", compass=True, profile=True)
-    w, h = plain.pixel_size(dpi)
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-    assert (render._furniture_stack_rects(top, d, 0, h, dpi)
-            == render._furniture_stack_rects(plain, d, 0, h, dpi))
-    assert render._profile_rect(top, d, (0, 0, w, h), dpi) == render._profile_rect(
-        plain, d, (0, 0, w, h), dpi)
+    canvas = Canvas.of(plain, dpi)
+    plain_corner = furniture.stack(plain, canvas, canvas.box)
+    top_corner = furniture.stack(top, canvas, canvas.box)
+    assert top_corner.boxes == plain_corner.boxes
+    assert (furniture.profile_rect(top, canvas, canvas.box, top_corner)
+            == furniture.profile_rect(plain, canvas, canvas.box, plain_corner))
     a, b = _overlays(plain, dpi), _overlays(top, dpi)
-    for x0, y0, x1, y1 in render._furniture_stack_rects(plain, d, 0, h, dpi):
+    for x0, y0, x1, y1 in plain_corner.boxes:
         assert np.array_equal(a[y0:y1, x0:x1], b[y0:y1, x0:x1])   # the same pixels
     # the band fields with no photo change nothing at all
     for side in ("top", "bottom"):
@@ -245,11 +246,10 @@ def test_occupancy_marks_routes_and_furniture(monkeypatch):
     assert col.max() - col.min() + 1 >= 2 * reach
     assert not occ.route[h // 4, w // 2] and not occ.route[:, :round(w * 0.05)].any()
     # the furniture: every label keep-out rect, the title block among them
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-    stack = render._furniture_stack_rects(spec, d, 0, h, dpi)
-    m = render._title_block_metrics(spec, d, dpi)
-    assert any(r[2] - r[0] >= m["bw"] for r in occ.rects)        # the title block
-    assert all(r in occ.rects for r in stack)
+    canvas = Canvas.of(spec, dpi)
+    corner = furniture.stack(spec, canvas, canvas.box)
+    assert any(r[2] - r[0] >= corner.cartouche.box.width for r in occ.rects)
+    assert all(r in occ.rects for r in corner.boxes)
     assert occ.trim_px == (0, 0, w, h)
 
 
@@ -297,16 +297,16 @@ def fonts(request, monkeypatch):
     """The host's faces, then the faces CI has (no Georgia): the labels are a different
     size, so the same name can land in a different slot. Both must keep clear of a frame."""
     if request.param == "fallback_fonts":
-        real = render.ImageFont.truetype
+        real = font_mod.ImageFont.truetype
 
         def truetype(name, *a, **k):
             if name in ("Georgia.ttf", "DejaVuSerif.ttf", "DejaVuSans.ttf"):
                 raise OSError("cannot open resource")
             return real(name, *a, **k)
-        monkeypatch.setattr(render.ImageFont, "truetype", truetype)
-        render._font_local.fonts = {}
+        monkeypatch.setattr(font_mod.ImageFont, "truetype", truetype)
+        font_mod.clear_cache()
     yield request.param
-    render._font_local.fonts = {}
+    font_mod.clear_cache()
 
 
 @pytest.mark.parametrize("place", ["anchor", "smart"])
@@ -367,13 +367,13 @@ def test_the_layout_occupancy_never_holds_its_own_boxes(tmp_path):
 
 # --- final fix M8 and M9 -----------------------------------------------------------------
 
-def test_the_lower_left_stack_top_refuses_a_bottom_band(tmp_path):
-    spec = _band(tmp_path, 2, "bottom")
-    d = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    with pytest.raises(ValueError):
-        render._furniture_stack_top(spec, d, 1000, 30)
-    top = _band(tmp_path, 2, "top")                 # the lower-left stack: an answer
-    assert 0 < render._furniture_stack_top(top, d, 1000, 30) < 1000
+def test_profile_strip_clears_the_corner_stack_at_either_end(tmp_path):
+    bottom = _band(tmp_path, 2, "bottom", profile=True)
+    top = _band(tmp_path, 2, "top", profile=True)
+    cb, ct = Canvas.of(bottom, 30), Canvas.of(top, 30)
+    sb, st = furniture.stack(bottom, cb, cb.box), furniture.stack(top, ct, ct.box)
+    assert furniture.profile_rect(bottom, cb, cb.box, sb).y0 >= sb.bottom
+    assert furniture.profile_rect(top, ct, ct.box, st).y1 <= st.top
 
 
 def test_band_numbers_follow_the_hotspot_order_not_the_object(tmp_path, monkeypatch):

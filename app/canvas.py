@@ -5,7 +5,7 @@ pixels make a printed inch. Ground and physical units become pixels here and now
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 
 import numpy as np
 from numpy.typing import NDArray
@@ -13,6 +13,22 @@ from numpy.typing import NDArray
 from app.spec import CompositionSpec
 
 type Point = tuple[float, float]
+
+
+class Box(NamedTuple):
+    """A pixel rectangle on a canvas, right and bottom exclusive."""
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+    @property
+    def width(self) -> int:
+        return self.x1 - self.x0
+
+    @property
+    def height(self) -> int:
+        return self.y1 - self.y0
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,3 +66,11 @@ class Canvas:
     def stroke(self, points: float) -> int:
         """A line width in whole pixels, never thinner than one."""
         return max(1, round(self.pt(points)))
+
+    @property
+    def box(self) -> Box:
+        return Box(0, 0, self.width, self.height)
+
+    def scaled(self, factor: float) -> Canvas:
+        """The same pixel grid at `dpi * factor` for furniture sizing."""
+        return Canvas(self.crop, self.width, self.height, self.dpi * factor)

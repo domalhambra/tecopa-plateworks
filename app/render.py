@@ -1,17 +1,17 @@
 # app/render.py
 from __future__ import annotations
-import functools, hashlib, json, math as _m, os, threading
+import functools, hashlib, json, math as _m, os
 from dataclasses import dataclass, replace
 import numpy as np
 import rasterio
 from rasterio.windows import from_bounds
 from rasterio.enums import Resampling
 from scipy.ndimage import gaussian_filter
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
-from app.spec import CompositionSpec, OffDemError, year_span as spec_year_span
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from app.spec import CompositionSpec, OffDemError
 from app.relief import shaded_relief, TEXTURE_RADIUS_M, VALLEY_RADIUS_M
-from app import contours, provenance, route, serialize, water
-from app.canvas import Canvas
+from app import contours, fonts, furniture, provenance, route, serialize, water
+from app.canvas import Box, Canvas
 from app import panels as panel_geo
 from app.route import TERMINUS_INK, TERMINUS_RING, TRACK_CASING, TRACK_INK
 from app.water import WATER_FILL
@@ -248,99 +248,6 @@ PHOTO_FRAME = (243, 237, 223)       # cream mat around a pinned photo
 PHOTO_EDGE = (54, 40, 30)           # thin dark keyline + connector stem
 # -------------------------------------------------------------------
 
-# ---- typographic roles -------------------------------------------------------------
-# One face per role rather than one face for the sheet: a poster has no chrome, no prose
-# and no code, so the web roles do not transfer (00_Resources/typography-standards.md).
-# A role is a NAME, not a file -- the faces are licensed and this repo is public, so the
-# operator binds them (TECOPA_FONT_<ROLE>) and the committed default is the free chain.
-TYPE_ROLES = ("body", "point", "area", "water", "title")
-
-# Font cache. Every label, every glyph-halo pass and every film frame asks for the
-# same handful of sizes, and each ask re-opened and re-parsed the TTF (a label-dense
-# sheet ~40 times, a 40-frame film ~40x that). The cache is THREAD-LOCAL on purpose:
-# Pillow's FreeTypeFont wraps one FT_Face whose glyph-rendering state is not
-# thread-safe, and this process renders a final and a proof refine on separate queue
-# threads -- a shared face could race and make a glyph nondeterministic (invariant 3).
-# Per-thread instances keep the win with no sharing at all.
-_FONT_CACHE_MAX = 256
-_font_local = threading.local()
-
-def _font(size, role="body"):
-    """The face for `role` at `size` px, memoized per thread on (bound face, size).
-    The env bindings are read on every call, so rebinding a role takes effect on the
-    next one. Roles bound to the same face share one cache entry -- and therefore one
-    FT_Face, which is why the cache is thread-local (see the note above)."""
-    return _font_at(_role_face(role), size)
-
-def _font_at(face, size):
-    cache = getattr(_font_local, "fonts", None)
-    if cache is None:
-        cache = _font_local.fonts = {}
-    key = (face, size)
-    font = cache.get(key)
-    if font is None:
-        if len(cache) >= _FONT_CACHE_MAX:      # a render uses a dozen sizes; this is
-            cache.clear()                      # a leak bound, not a working set
-        font = cache[key] = _load_font(*key)
-    return font
-
-def _role_face(role):
-    """The operator's binding for `role`: the role-specific env var, else the sheet-wide
-    TECOPA_FONT, else "" -- the committed Georgia/DejaVu chain in `_load_font`."""
-    if role not in TYPE_ROLES:
-        raise ValueError(f"unknown type role {role!r}; expected one of {TYPE_ROLES}")
-    return (os.environ.get(f"TECOPA_FONT_{role.upper()}")
-            or os.environ.get("TECOPA_FONT") or "")
-
-def _role_case(role):
-    """Casing for the caps register under this role's binding. "upper" (default): the
-    free chain has no small caps, so an area name is set ALL CAPS. "mixed": the operator
-    bound a caps/small-caps face (Advocate draws small caps from its LOWERCASE positions
-    and exposes no smcp), so the name must keep its own case for the register to appear.
-    Face-dependent, so it rides with the binding as TECOPA_FONT_<ROLE>_CASE rather than
-    living in the kind table."""
-    v = (os.environ.get(f"TECOPA_FONT_{role.upper()}_CASE") or "upper").lower()
-    if v not in ("upper", "mixed"):
-        raise ValueError(f"TECOPA_FONT_{role.upper()}_CASE must be 'upper' or 'mixed', got {v!r}")
-    return v
-
-_NORM_PROBE_PX = 100     # metric probe size; the scale is a ratio, so any size works
-
-def _size_scale(role, caps):
-    """Perceived-size correction for a bound face: cap-height governs the caps register,
-    x-height governs text sizes (typography-standards.md), and point size alone is not
-    comparable across families -- Hermes Maia's x-height is 0.538 em against Georgia's
-    0.481, an 11.9% difference at equal nominal size. The reference is the DEFAULT
-    chain's own metric, so an unbound role scales by exactly 1.0 on every host, and a
-    bound face sets at the perceived size of the face it replaces. Clamped: a metric
-    probe gone wrong must never scale a label to invisible or absurd."""
-    bound = _role_face(role)
-    if not bound:
-        return 1.0
-    ch = "H" if caps else "x"
-    def metric(face):
-        l, t, r, b = _font_at(face, _NORM_PROBE_PX).getbbox(ch)
-        return max(1, b - t)
-    return min(1.4, max(0.7, metric("") / metric(bound)))
-
-def _load_font(override, size):
-    # TECOPA_FONT lets the operator drop in a licensed display face (a real
-    # poster face beats the DejaVu screen workhorse); then the serif chain.
-    names = [override] if override else []
-    names += ["Georgia.ttf", "DejaVuSerif.ttf", "DejaVuSans.ttf"]
-    for name in names:
-        try:
-            return ImageFont.truetype(name, size)
-        except Exception:
-            continue
-    # load_default() with no size ignores the request (~10 px bitmap font), which
-    # would shrink labels -- and the sheet-scaled PROOF watermark -- to invisible
-    # on a host without the TTFs above. Pillow >= 10.1 scales the default font.
-    try:
-        return ImageFont.load_default(size)
-    except TypeError:
-        return ImageFont.load_default()
-
 def _draw_glyph(d, name, cx, cy, r, color):
     """Draw a small cartographic icon centred at (cx,cy), scaled to radius r. Vector
     primitives only (no font/emoji dependency) so the same spec renders identically
@@ -387,7 +294,7 @@ def _draw_markers(img, spec, elev_lum, out_w, out_h, dpi):
     img = Image.alpha_composite(img.convert("RGBA"), shadow)
 
     d = ImageDraw.Draw(img, "RGBA")
-    label_font = _font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
+    label_font = fonts.font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
     # the gallery band: a photo's spot is a numbered mark, its caption hangs in the band.
     # Keyed by the hotspot's index, never by the object: one dict can sit twice in a list.
     numbers = ({i: k + 1 for k, i in enumerate(_photo_indices(spec))}
@@ -491,11 +398,6 @@ def _band_active(spec):
     A band layout with no photo changes nothing."""
     return getattr(spec, "photo_layout", "open") == "band" and bool(_photo_indices(spec))
 
-def _furniture_on_top(spec):
-    """A bottom band sends the furniture stack to the upper left (B2). With a top band,
-    or no band, the stack stays in the lower left where it has always been."""
-    return _band_active(spec) and getattr(spec, "photo_band_side", "top") == "bottom"
-
 def _finite_real(v):
     """A finite real number, never a bool; a huge int that overflows a float is not."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -559,7 +461,7 @@ def _band_segments_in(spec, w_in):
     """[(x0, x1)] in inches from the trim's left edge where band boxes may sit: one per
     panel of a set (so no box crosses a seam band), else one across the sheet; each
     inside its keyline by the band pad."""
-    inset = KEYLINE_INSET_IN + BAND_PAD_IN
+    inset = furniture.KEYLINE_INSET_IN + BAND_PAD_IN
     spans = panel_geo.panel_spans_in(spec) if panel_geo.is_set(spec) else [(0.0, w_in)]
     return [(x0 + inset, x1 - inset) for x0, x1 in spans]
 
@@ -602,7 +504,7 @@ def _band_layout_in(spec, w_in, h_in):
         k = min(open_, key=lambda k: ((counts[k] + 1) / widths[k], k))
         counts[k] += 1
     height = band_height_in(spec)
-    inset = KEYLINE_INSET_IN
+    inset = furniture.KEYLINE_INSET_IN
     y0 = inset if spec.photo_band_side != "bottom" else h_in - inset - height
     cy = y0 + pad + box * ft + box / 2
     slots = []
@@ -631,7 +533,7 @@ def _band_strip_px(spec, out_w, out_h, dpi, trim=None):
 
 def _draw_number(d, text, cx, cy, size, fill):
     """A photo number centred on (cx, cy): the band box's badge and the spot's mark."""
-    font = _font(max(6, round(size)))
+    font = fonts.font(max(6, round(size)))
     l, t, r, b = d.textbbox((0, 0), text, font=font)
     d.text((cx - (r - l) / 2 - l, cy - (b - t) / 2 - t), text, fill=fill, font=font)
 
@@ -763,7 +665,7 @@ def _draw_photo_band(img, spec, out_w, out_h, dpi, trim=None, sheet=None):
     shadow_r = max(1.0, box * 0.04)
     _, ft, fb = _photo_frame_fracs(spec.photo_frame_style)
     full_frame_in = spec.photo_box_in * (1 + ft + fb)
-    cap_font = _font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
+    cap_font = fonts.font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
     dia = max(5, round(spec.marker_diameter_in * dpi))
     for k, (i, (cx_in, cy_in, slot_in)) in enumerate(zip(_photo_indices(spec), lay["slots"])):
         hs = spec.hotspots[i]
@@ -800,316 +702,6 @@ def _draw_photo_band(img, spec, out_w, out_h, dpi, trim=None, sheet=None):
                         out_w, out_h, x_lo=lo, x_hi=hi)
     return img
 
-# ---- finished-sheet furniture (V1-10 print-correctness): keyline + title block ----
-KEYLINE_INSET_IN = 0.25         # thin frame inset from the sheet edge
-KEYLINE_PT = 0.6
-TITLE_INSET_IN = 0.35           # title block inset from the sheet corner
-PROFILE_INSET_IN = 0.35         # rev-2 strip inset from the sheet corner: physical,
-                                # the TITLE_INSET_IN datum so the strip's left edge
-                                # ALIGNS with the cartouche's (invariant 2; rev 1
-                                # kept the shipped MARGIN_FRAC proportion for
-                                # byte-identity)
-PROFILE_GAP_IN = 0.16           # clear air between the cartouche stack and the strip
-FURNITURE_BASE_IN2 = 17.0 * 22.0   # the sheet all furniture sizes are designed on:
-                                   # the large sheet of the two-size menu (2026-10-11)
-FURNITURE_SCALE_MIN = 0.80         # the 11 x 17: smaller, with a 6 pt credit line
-FURNITURE_SCALE_MAX = 2.0          # oversize sheets: grow, never into novelty
-# ------------------------------------------------------------------------------------
-
-def _furniture_scale(spec):
-    """Furniture grows with the sheet (Dom): a larger sheet hangs farther from the
-    eye, so the compass, cartouche and scale bar scale with the sheet's linear size
-    (sqrt of area) relative to the 17x22 they are designed on -- then the client's
-    furniture_scale slider multiplies the auto-appropriate size. A set is sized as one
-    of its panels. A pure function of the spec, so proof == final at any DPI
-    (invariant 1)."""
-    # a set hangs as panels of 17 x 22 in, so its furniture is sized for one panel
-    w, h = panel_geo.panel_size_in(spec)
-    s = (w * h / FURNITURE_BASE_IN2) ** 0.5
-    return min(max(s, FURNITURE_SCALE_MIN), FURNITURE_SCALE_MAX) * spec.furniture_scale
-
-def _year_span(spec):
-    """The poster's year span for the cartouche caption. The one implementation lives
-    on app.spec (year_span) so the download-name builder in main.py can't drift from
-    what the cartouche prints; this thin delegate keeps the render-local call sites."""
-    return spec_year_span(spec.track_days)
-
-def _stats_line(spec, dpi):
-    """A deterministic cartographic caption from the spec alone: the edition line (from
-    the second edition on), approximate scale ratio, distinct days, total mileage. No
-    wall clock, no locale (invariant 3)."""
-    import math
-    parts = []
-    # living editions: a poster carried forward wears its edition + the years it spans,
-    # set at the head of the caption. Edition 1 (every pre-feature poster) adds nothing,
-    # so its stats line is byte-identical to before the feature.
-    edition = getattr(spec, "edition", 1) or 1
-    if edition >= 2:
-        parts.append(f"EDITION {edition}")
-        span = _year_span(spec)
-        if span:
-            parts.append(span)
-    ratio = (spec.crop[2] - spec.crop[0]) / (spec.print_w_in * 0.0254)
-    if ratio > 0:
-        mag = 10 ** max(0, int(math.floor(math.log10(ratio))) - 1)
-        parts.append(f"~1:{round(ratio / mag) * mag:,.0f}")
-    days = {d for d in (spec.track_days or []) if d}
-    if days:
-        parts.append(f"{len(days)} DAY" + ("S" if len(days) != 1 else ""))
-    # dedupe segments identical in BOTH day and geometry (the same file uploaded
-    # twice) so the printed mileage doesn't double-count -- while the same route
-    # honestly re-traveled on different days still sums (red-team).
-    tdays = list(spec.track_days or [])
-    tdays += [None] * (len(spec.tracks) - len(tdays))
-    seen, dist_m = set(), 0.0
-    for t, day in zip(spec.tracks, tdays):
-        a = np.asarray(t)
-        if len(a) < 2:
-            continue
-        key = (day, a.tobytes())
-        if key in seen:
-            continue
-        seen.add(key)
-        dist_m += float(np.hypot(np.diff(a[:, 0]), np.diff(a[:, 1])).sum())
-    if dist_m > 0:
-        parts.append(f"{dist_m / 1609.344:.0f} MI")
-    return " · ".join(parts)
-
-def _draw_keyline(img, out_w, out_h, dpi, trim=None):
-    """A thin dark frame just inside the TRIM edge (the sheet until bleed lands) -- the
-    'deliberate' finish that reads as a plate mark, and the trim-safe zone. Physical
-    inset/width, so proof and final agree and the frame survives the lab's cut."""
-    tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
-    d = ImageDraw.Draw(img, "RGBA")
-    inset = round(KEYLINE_INSET_IN * dpi)
-    w = max(1, round(_pt_to_px(KEYLINE_PT, dpi)))
-    d.rectangle([tx0 + inset, ty0 + inset, tx1 - 1 - inset, ty1 - 1 - inset],
-                outline=TERMINUS_INK + (200,), width=w)
-    return img
-
-# Cartouche conventions after the reference sheets (USGS quads, NatGeo/Swisstopo):
-# tracked caps, hairline rule, a true graphic scale bar, square-cornered keyline box.
-TITLE_TRACKING_EM = 0.14        # title letterspacing, fraction of font size
-STATS_TRACKING_EM = 0.08
-SCALE_BAR_TARGET_IN = 1.9       # aim length of the bar on the sheet
-SCALE_BAR_H_IN = 0.05
-NICE_MILES = (0.5, 1, 2, 3, 4, 5, 8, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200)
-
-def _tracked_width(d, text, font, tracking):
-    if not text:
-        return 0
-    return round(sum(d.textlength(ch, font=font) for ch in text)
-                 + tracking * (len(text) - 1))
-
-def _tracked_text(d, xy, text, font, fill, tracking, stroke=0):
-    """PIL has no letterspacing; draw per glyph with an added tracking gap --
-    the wide-tracked caps every classic map cartouche sets its title in. `stroke`
-    (px) draws each glyph with a round outline in the same fill: the label halo."""
-    x, y = xy
-    for ch in text:
-        if stroke:
-            d.text((x, y), ch, fill=fill, font=font, stroke_width=stroke, stroke_fill=fill)
-        else:
-            d.text((x, y), ch, fill=fill, font=font)
-        x += d.textlength(ch, font=font) + tracking
-
-def _scale_bar_miles(spec, dpi, fs=1.0):
-    """(miles, px) for the graphic scale bar: the 'nice' mileage whose true length
-    on the sheet is closest to the target. Derived from the spec alone (invariant 3).
-    `fs` scales the TARGET length only -- the returned px length is always the true
-    ground length at the real output dpi, or the bar would lie on large sheets."""
-    gpp = (spec.crop[2] - spec.crop[0]) / (spec.print_w_in * dpi)   # ground m / px
-    target_px = SCALE_BAR_TARGET_IN * fs * dpi
-    best = min(NICE_MILES, key=lambda mi: abs(mi * 1609.344 / gpp - target_px))
-    return best, best * 1609.344 / gpp
-
-def _title_block_metrics(spec, d, dpi):
-    """Measured geometry of the cartouche (None when there's no title). Shared by
-    _draw_title_block and the compass placement above it, so they can't drift.
-    Everything physical is sized at `fdpi` -- the furniture-effective dpi -- so the
-    whole plate enlarges as one engraving on big sheets; only the scale bar's ground
-    length is computed at the real dpi (it must stay true)."""
-    if not spec.title_text.strip():
-        return None
-    fs = _furniture_scale(spec)
-    fdpi = dpi * fs
-    title = spec.title_text.strip().upper()
-    stats = _stats_line(spec, dpi)
-    # the data credit (stamped on the spec at proof time -- never read from region
-    # data here): a third row of tracked caps under the stats, smaller and quieter.
-    credit = spec.credit_text.strip().upper()
-    t_size = max(12, round(_pt_to_px(spec.title_pt, fdpi) * _size_scale("title", caps=True)))
-    s_size = max(8, round(_pt_to_px(spec.label_pt * 0.85, fdpi)))
-    c_size = max(7, round(_pt_to_px(spec.label_pt * 0.62, fdpi)))
-    title_font = _font(t_size, "title")    # the cartouche's display line; the rest of
-    stats_font = _font(s_size)             # the furniture stays on the body face
-    credit_font = _font(c_size)
-    bar_font = _font(max(7, round(_pt_to_px(spec.label_pt * 0.7, fdpi))))
-    # track off the requested size, not font.size (the bitmap fallback has none)
-    t_track = round(t_size * TITLE_TRACKING_EM)
-    s_track = round(s_size * STATS_TRACKING_EM)
-    c_track = round(c_size * STATS_TRACKING_EM)
-    _, tt, _, tb = d.textbbox((0, 0), title, font=title_font)
-    th = tb - tt
-    tw = _tracked_width(d, title, title_font, t_track)
-    if stats:
-        _, st_, _, sb = d.textbbox((0, 0), stats, font=stats_font)
-        sh = sb - st_
-        sw = _tracked_width(d, stats, stats_font, s_track)
-    else:
-        st_ = sh = sw = 0
-    if credit:
-        _, ct, _, cb = d.textbbox((0, 0), credit, font=credit_font)
-        ch = cb - ct
-        cw = _tracked_width(d, credit, credit_font, c_track)
-    else:
-        ct = ch = cw = 0
-    miles, bar_px = _scale_bar_miles(spec, dpi, fs)
-    bar_h = max(3, round(SCALE_BAR_H_IN * fdpi))
-    _, lt, _, lb = d.textbbox((0, 0), f"{miles:g} MI", font=bar_font)
-    lbl_h = lb - lt
-    gap = max(3, round(0.35 * (sh or th)))
-    rule_h = gap * 2                          # rule row: hairline + air on both sides
-    pad = max(6, round(0.16 * fdpi))
-    content_w = max(tw, sw, cw, round(bar_px))
-    bh = (pad + th + rule_h + (sh + gap if stats else 0)
-          + (ch + gap if credit else 0) + bar_h + 2 + lbl_h + pad)
-    return {"title": title, "stats": stats, "credit": credit,
-            "title_font": title_font, "stats_font": stats_font,
-            "credit_font": credit_font, "bar_font": bar_font,
-            "t_track": t_track, "s_track": s_track, "c_track": c_track,
-            "tt": tt, "th": th, "tw": tw, "st": st_, "sh": sh, "sw": sw,
-            "ct": ct, "ch": ch, "cw": cw,
-            "miles": miles, "bar_px": round(bar_px), "bar_h": bar_h, "lbl_h": lbl_h,
-            "gap": gap, "rule_h": rule_h, "pad": pad, "fdpi": fdpi,
-            "bw": content_w + 2 * pad, "bh": bh}
-
-def _draw_title_block(img, spec, out_w, out_h, dpi, trim=None):
-    """The cartouche, after the reference sheets: centered tracked-caps title over a
-    hairline rule, the stats caption, and a true graphic scale bar (USGS-style
-    alternating segments) -- inside a square-cornered plate with a fine keyline.
-    Anchored to the TRIM box (the sheet until bleed lands) so it survives the cut."""
-    tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
-    d = ImageDraw.Draw(img, "RGBA")
-    m = _title_block_metrics(spec, d, dpi)
-    if m is None:
-        return img
-    inset = round(TITLE_INSET_IN * m["fdpi"])
-    # lower left, or upper left when a bottom photo band takes the lower end (B2)
-    x = tx0 + inset
-    y = ty0 + inset if _furniture_on_top(spec) else ty1 - inset - m["bh"]
-    bw, pad = m["bw"], m["pad"]
-    cx = x + bw / 2
-    d.rectangle([x, y, x + bw, y + m["bh"]], fill=LABEL_PLATE + (235,))
-    kl = max(1, round(_pt_to_px(0.5, m["fdpi"])))
-    d.rectangle([x + kl + 1, y + kl + 1, x + bw - kl - 1, y + m["bh"] - kl - 1],
-                outline=TERMINUS_INK + (170,), width=kl)
-    cy = y + pad
-    _tracked_text(d, (cx - m["tw"] / 2, cy - m["tt"]), m["title"],
-                  m["title_font"], LABEL_INK + (255,), m["t_track"])
-    cy += m["th"]
-    rw = max(m["tw"], m["sw"]) * 0.8          # the hairline rule, centred
-    ry = cy + m["rule_h"] / 2
-    d.line([(cx - rw / 2, ry), (cx + rw / 2, ry)],
-           fill=TERMINUS_INK + (110,), width=max(1, round(_pt_to_px(0.4, m["fdpi"]))))
-    cy += m["rule_h"]
-    if m["stats"]:
-        _tracked_text(d, (cx - m["sw"] / 2, cy - m["st"]), m["stats"],
-                      m["stats_font"], LABEL_INK + (205,), m["s_track"])
-        cy += m["sh"] + m["gap"]
-    if m["credit"]:
-        # the data credit: quieter ink than the stats -- attribution, not headline
-        _tracked_text(d, (cx - m["cw"] / 2, cy - m["ct"]), m["credit"],
-                      m["credit_font"], LABEL_INK + (170,), m["c_track"])
-        cy += m["ch"] + m["gap"]
-    # graphic scale bar: four alternating segments, keyline-edged, end labels
-    bx = cx - m["bar_px"] / 2
-    seg = m["bar_px"] / 4
-    for i in range(4):
-        fill = TERMINUS_INK + (230,) if i % 2 == 0 else LABEL_PLATE + (255,)
-        d.rectangle([bx + i * seg, cy, bx + (i + 1) * seg, cy + m["bar_h"]], fill=fill)
-    d.rectangle([bx, cy, bx + m["bar_px"], cy + m["bar_h"]],
-                outline=TERMINUS_INK + (220,), width=max(1, round(_pt_to_px(0.35, m["fdpi"]))))
-    ly = cy + m["bar_h"] + 2
-    d.text((bx, ly), "0", fill=LABEL_INK + (190,), font=m["bar_font"])
-    lbl = f"{m['miles']:g} MI"
-    lw = d.textlength(lbl, font=m["bar_font"])
-    d.text((bx + m["bar_px"] - lw, ly), lbl, fill=LABEL_INK + (190,), font=m["bar_font"])
-    return img
-
-COMPASS_DIAMETER_IN = 0.85      # rose size on the sheet
-
-def _compass_geometry(spec, d, dpi, tx0, ty0, ty1, m):
-    """(cx, cy, R, fdpi) of the rose: the one placement the painter and the keep-out
-    read. Lower left above the cartouche; with a bottom photo band (B2) the stack is
-    mirrored into the upper left, the cartouche in the corner and the rose, its N on
-    top, just under it."""
-    fdpi = dpi * _furniture_scale(spec)   # the rose enlarges as one engraving
-    R = COMPASS_DIAMETER_IN * fdpi / 2.0
-    inset = round(TITLE_INSET_IN * fdpi)
-    if _furniture_on_top(spec):
-        top = ty0 + inset + ((m["bh"] + round(0.16 * fdpi)) if m else 0)
-        f = _font(max(10, round(_pt_to_px(11.5, fdpi))))
-        nl, nt, nr, nb = d.textbbox((0, 0), "N", font=f)
-        nh = nb - nt
-        pad = max(2, round(nh * 0.22))
-        return tx0 + inset + R, top + pad + nh + round(0.05 * fdpi) + R, R, fdpi
-    base_y = ty1 - inset - ((m["bh"] + round(0.16 * fdpi)) if m else 0)
-    return tx0 + inset + R, base_y - R, R, fdpi
-
-def _draw_compass(img, spec, out_w, out_h, dpi, trim=None):
-    """An eight-point split-shaded compass rose above the cartouche, bottom-left,
-    after the classic engraved roses: short intercardinal points under the long
-    cardinals, a double ring, north point long, each point half umber / half paper,
-    a small N above. Vector-only + physical sizes, so the same spec renders
-    identically at any DPI and on any machine. Anchored to the TRIM box (the sheet
-    until bleed lands) so it survives the cut. A bottom photo band mirrors the stack
-    into the upper left (_compass_geometry)."""
-    if not spec.compass:
-        return img
-    import math as _m
-    tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
-    d = ImageDraw.Draw(img, "RGBA")
-    m = _title_block_metrics(spec, d, dpi)
-    cx, cy, R, fdpi = _compass_geometry(spec, d, dpi, tx0, ty0, ty1, m)
-    # a soft paper ground, keyline-edged so it reads as a set medallion, not a blob
-    d.ellipse([cx - R * 1.16, cy - R * 1.16, cx + R * 1.16, cy + R * 1.16],
-              fill=LABEL_PLATE + (160,),
-              outline=TERMINUS_INK + (110,), width=max(1, round(_pt_to_px(0.35, fdpi))))
-    # double ring: the outer line and an inner hairline
-    d.ellipse([cx - R, cy - R, cx + R, cy + R],
-              outline=TERMINUS_INK + (210,), width=max(1, round(_pt_to_px(0.6, fdpi))))
-    r2 = R * 0.78
-    d.ellipse([cx - r2, cy - r2, cx + r2, cy + r2],
-              outline=TERMINUS_INK + (130,), width=max(1, round(_pt_to_px(0.35, fdpi))))
-
-    def point(angle_deg, length, half_w, dark_a=235, light_a=245):
-        a = _m.radians(angle_deg - 90)                     # 0 deg = north, y down
-        tip = (cx + length * _m.cos(a), cy + length * _m.sin(a))
-        left = (cx + half_w * _m.cos(a - _m.pi / 2), cy + half_w * _m.sin(a - _m.pi / 2))
-        right = (cx + half_w * _m.cos(a + _m.pi / 2), cy + half_w * _m.sin(a + _m.pi / 2))
-        d.polygon([tip, left, (cx, cy)], fill=TERMINUS_INK + (dark_a,))
-        d.polygon([tip, right, (cx, cy)], fill=TERMINUS_RING + (light_a,))
-
-    for ang in (45, 135, 225, 315):                        # intercardinals, underneath
-        point(ang, R * 0.40, R * 0.09, dark_a=200, light_a=235)
-    for ang, ln in ((90, R * 0.62), (180, R * 0.62), (270, R * 0.62), (0, R * 0.95)):
-        point(ang, ln, R * 0.16)                           # cardinals; north last, long
-    hub = R * 0.075
-    d.ellipse([cx - hub, cy - hub, cx + hub, cy + hub], fill=TERMINUS_INK + (255,))
-    hub2 = R * 0.032
-    d.ellipse([cx - hub2, cy - hub2, cx + hub2, cy + hub2], fill=TERMINUS_RING + (255,))
-    f = _font(max(10, round(_pt_to_px(11.5, fdpi))))
-    nl, nt, nr, nb = d.textbbox((0, 0), "N", font=f)
-    nw, nh = nr - nl, nb - nt
-    nx, ny = cx - nw / 2, cy - R - nh - round(0.05 * fdpi)
-    pad = max(2, round(nh * 0.22))
-    # a mini paper plate behind the N (house label style) -- the bare letter sat on
-    # terrain above the rose's ground disc and vanished over dark ridges
-    d.rounded_rectangle([nx - pad, ny - pad, nx + nw + pad, ny + nh + pad],
-                        radius=pad, fill=LABEL_PLATE + (220,))
-    d.text((nx - nl, ny - nt), "N", fill=TERMINUS_INK + (240,), font=f)
-    return img
 
 def _load_region_json(region_dir, name):
     """A region asset, or None when the plate doesn't carry it. Closed explicitly:
@@ -1462,7 +1054,7 @@ def _marker_rects(spec, d, out_w, out_h, dpi):
     paints them. A band's numbered photo mark has no plate: its caption hangs in the band."""
     dia = max(5, round(spec.marker_diameter_in * dpi))
     r = dia / 2.0
-    font = _font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
+    font = fonts.font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
     numbered = set(_photo_indices(spec)) if _band_active(spec) else set()
     rects = []
     for cx, cy, i, hs in _marker_spots(spec, out_w, out_h):
@@ -1489,37 +1081,24 @@ def _names_a_marker_prints(cands, spec, out_w, out_h, dpi):
 
 def _label_keepout(spec, d, out_w, out_h, dpi, trim=None):
     """The occupied rects auto label placement must avoid: the furniture stack's
-    measured boxes, the clear bands, and the elevation strip's EXACT rect. The stack
-    and the strip share geometry with their painters (_furniture_stack_rects,
-    _profile_rect) so painter and keep-out can't drift. The furniture
-    rects are TRIM-anchored (the sheet until bleed lands) since that is where the
-    cartouche/compass/strip draw; the clear bands stay canvas-relative (they are
-    wallpaper furniture, and bleed is print-only -- the two never coexist)."""
-    tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
-    # the furniture sits in panel 1 of a set, so its keep-out does too
-    fx0, fy0, fx1, fy1 = panel_geo.furniture_trim_px(spec, dpi, (tx0, ty0, tx1, ty1))
-    # the bottom-left stack as drawn: the cartouche's and the compass's own measured
-    # boxes (_furniture_stack_rects), none when neither draws. This was a fixed
-    # 3.4 x 2.5 in guess until 2026-09-27; a long title or credit line made the real
-    # cartouche wider (about 5.9 in on the Tecopa sheet) and names ran under it.
-    keepout = _furniture_stack_rects(spec, d, fx0, fy1, dpi, ty0=fy0)
+    measured boxes, the clear bands, and the elevation strip's exact rect."""
+    canvas = Canvas(spec.crop, out_w, out_h, dpi)
+    trim_box = Box(*trim) if trim is not None else canvas.box
+    ftrim = Box(*panel_geo.furniture_trim_px(spec, dpi, trim_box))
+    corner = furniture.stack(spec, canvas, ftrim)
+    keepout = list(corner.boxes)
     if spec.top_clear_frac > 0:
-        # phone/tablet wallpapers: the OS draws the lock-screen clock across the top,
-        # so auto-placed geography stays out of that band (user-placed markers don't).
         keepout.append((0, 0, out_w, round(spec.top_clear_frac * out_h)))
     if spec.bottom_clear_frac > 0:
-        # the band's bottom twin (v1.11): phone home-indicator / lock-screen quick
-        # controls, a Reel's caption + action zone. Same contract as the clock band.
         keepout.append((0, out_h - round(spec.bottom_clear_frac * out_h), out_w, out_h))
     if spec.profile:
-        keepout.append(_profile_rect(spec, d, (fx0, fy0, fx1, fy1), dpi))
+        keepout.append(furniture.profile_rect(spec, canvas, ftrim, corner))
     if panel_geo.is_set(spec):
-        # each seam acts as a sheet edge: no name is cut by one or hidden behind a gap
         keepout += panel_geo.seam_bands_px(spec, dpi, round(GEO_EDGE_IN * dpi))
-        keepout += _panel_mark_rects(spec, d, panel_geo.panel_rects_px(spec, dpi), dpi)
+        frames = [Box(*r) for r in panel_geo.panel_rects_px(spec, dpi)]
+        keepout += [m.box for m in furniture.panel_marks(spec, canvas, frames)]
     if _band_active(spec):
-        # the gallery band's strip: a name under a photo is a name nobody reads
-        keepout.append(_band_strip_px(spec, out_w, out_h, dpi, (tx0, ty0, tx1, ty1)))
+        keepout.append(_band_strip_px(spec, out_w, out_h, dpi, trim_box))
     return keepout
 
 
@@ -1605,10 +1184,10 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
         pt_size, caps, _, role = GEO_KINDS[kind]
         # casing follows the binding (small-caps faces want lowercase); tracking follows
         # the REGISTER -- an area name stays letterspaced in either casing.
-        text = name.upper() if caps and _role_case(role) == "upper" else name
-        px = _pt_to_px(pt_size, dpi) * _size_scale(role, caps)
+        text = name.upper() if caps and fonts.role_case(role) == "upper" else name
+        px = _pt_to_px(pt_size, dpi) * fonts.size_scale(role, caps=caps)
         tracking = px * GEO_TRACKING_EM if caps else 0
-        font = _font(max(9, round(px)), role)
+        font = fonts.font(max(9, round(px)), role)
 
         # curved along the spine for a long-enough linear landform; else straight.
         if kind in GEO_CURVE_KINDS and path and len(path) >= 2:
@@ -1621,7 +1200,7 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
                     placed.append(("curved", glyphs, font, halo))
                 continue
 
-        tw = _tracked_width(d, text, font, tracking)
+        tw = fonts.Tracked(font, tracking).width(text)
         l, t, r, b = d.textbbox((0, 0), text, font=font)
         th = b - t
         if spec.label_place == "smart":
@@ -1661,7 +1240,7 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
                 _draw_glyph_rotated(img, ch, (cx, cy), ang, font, halo, halo_mask=halo_mask)
         else:
             _, x0, y0, text, font, tracking, halo, _ = entry
-            _tracked_text(hd, (x0, y0), text, font, 255, tracking, stroke=halo)
+            fonts.Tracked(font, tracking, halo).draw(hd, (x0, y0), text, 255)
     _composite_halo(img, halo_mask, dpi)
     d = ImageDraw.Draw(img, "RGBA")
     for entry in placed:
@@ -1671,7 +1250,7 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
                 _draw_glyph_rotated(img, ch, (cx, cy), ang, font, halo)
         else:
             _, x0, y0, text, font, tracking, halo, _ = entry
-            _tracked_text(d, (x0, y0), text, font, GEO_LABEL_INK + (255,), tracking)
+            fonts.Tracked(font, tracking).draw(d, (x0, y0), text, GEO_LABEL_INK + (255,))
     return img
 
 # The compose->rasterize seam, split into three stages so a time-lapse can paint the
@@ -1800,213 +1379,35 @@ def _paint_base(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
     rgb = np.asarray(himg.convert("RGB"))
     return rgb, _luminance(rgb)
 
-def _furniture_stack_rects(spec, d, tx0, ty1, dpi, ty0=0):
-    """[(x0, y0, x1, y1)] boxes (x1, y1 exclusive) of the bottom-left furniture stack
-    as painted: the cartouche plate, then the compass disc with the N label above the
-    rose. Computed with the painters' OWN arithmetic (_draw_title_block /
-    _draw_compass) so they can't drift from what they draw. Each box runs from the
-    corner datum (tx0, ty1) -- the trim box's bottom-left once bleed lands, the
-    sheet's until then -- so the inset margin beside the stack stays clear too. Empty
-    when there is no stack (no title, no compass).
-
-    With a bottom photo band (B2) the stack is in the upper left, and each box runs
-    from the top corner datum (tx0, ty0) down to its painted bottom instead."""
-    fdpi = dpi * _furniture_scale(spec)
-    inset = round(TITLE_INSET_IN * fdpi)
-    m = _title_block_metrics(spec, d, dpi)
-    rects = []
-    if _furniture_on_top(spec):
-        if m:
-            rects.append((tx0, ty0, tx0 + inset + m["bw"] + 1, ty0 + inset + m["bh"] + 1))
-        if spec.compass:
-            cx, cy, R, _ = _compass_geometry(spec, d, dpi, tx0, ty0, ty1, m)
-            ring = max(1, round(_pt_to_px(0.35, fdpi)))
-            rects.append((tx0, ty0, _m.ceil(cx + R * 1.16) + ring + 1,
-                          _m.ceil(cy + R * 1.16) + ring + 1))
-        return rects
-    if m:
-        rects.append((tx0, ty1 - inset - m["bh"], tx0 + inset + m["bw"] + 1, ty1))
-    if spec.compass:
-        R = COMPASS_DIAMETER_IN * fdpi / 2.0
-        base_y = ty1 - inset - ((m["bh"] + round(0.16 * fdpi)) if m else 0)
-        cx, cy = tx0 + inset + R, base_y - R
-        f = _font(max(10, round(_pt_to_px(11.5, fdpi))))
-        nl, nt, nr, nb = d.textbbox((0, 0), "N", font=f)
-        nh = nb - nt
-        pad = max(2, round(nh * 0.22))
-        top = round(cy - R - nh - round(0.05 * fdpi)) - pad
-        ring = max(1, round(_pt_to_px(0.35, fdpi)))      # the paper disc's keyline
-        rects.append((tx0, top, _m.ceil(cx + R * 1.16) + ring + 1, ty1))
-    return rects
-
-
-def _furniture_stack_top(spec, d, ty1, dpi):
-    """Sheet y of the topmost painted pixel of the bottom-left furniture stack
-    (cartouche plate + compass disc + the N label above the rose), the top of
-    _furniture_stack_rects. ty1 is the bottom of the furniture datum (the trim box's
-    bottom once bleed lands; the sheet bottom until then). Returns ty1 when there is
-    no stack (no title, no compass). The lower-left stack only: with a bottom photo
-    band the stack is in the upper left and _profile_rect reads its bottom instead, so
-    asking this of such a spec raises ValueError rather than answer a wrong top."""
-    if _furniture_on_top(spec):
-        raise ValueError("_furniture_stack_top measures the lower-left stack; a bottom "
-                         "photo band puts it in the upper left")
-    return min([ty1] + [r[1] for r in _furniture_stack_rects(spec, d, 0, ty1, dpi)])
-
-
-def _profile_rect(spec, d, trim, dpi):
-    """(x0, y0, x1, y1) of the elevation-profile strip -- the ONE geometry that the
-    painter AND the label keep-out read, so they can't drift (the
-    _title_block_metrics pattern). trim is the furniture datum box (the full sheet
-    until bleed lands). Rev 1 reproduces the shipped proportional layout VERBATIM:
-    the manifest names no engine version, so old posters' pixels are the contract.
-    Rev 2 is physical (invariant 2) and measured: inset in inches, stacked clear of
-    the cartouche + compass at any furniture_scale, height clamped so the strip can
-    never climb past the keyline."""
-    tx0, ty0, tx1, ty1 = trim
-    tw = tx1 - tx0
-    fs = _furniture_scale(spec)
-    ph = max(1, round(spec.profile_height_in * dpi * fs))
-    fdpi = dpi * fs
-    inset = round(PROFILE_INSET_IN * fdpi)
-    gap = round(PROFILE_GAP_IN * fdpi)
-    if _furniture_on_top(spec):
-        # a bottom photo band: the strip hangs under the upper-left stack, the
-        # mirror of its place above the lower-left one
-        stack = _furniture_stack_rects(spec, d, tx0, ty1, dpi, ty0=ty0)
-        y0 = max([ty0 + inset] + [r[3] + gap for r in stack])
-        y_bot_max = ty1 - round(KEYLINE_INSET_IN * dpi) - max(1, round(0.05 * fdpi))
-        ph = max(1, min(ph, y_bot_max - y0))
-        x0 = tx0 + inset
-        pw = min(tw - 2 * inset, round(ph * 3.4))
-        return x0, y0, x0 + pw, y0 + ph
-    y1 = min(ty1 - inset, _furniture_stack_top(spec, d, ty1, dpi) - gap)
-    y_top_min = ty0 + round(KEYLINE_INSET_IN * dpi) + max(1, round(0.05 * fdpi))
-    ph = max(1, min(ph, y1 - y_top_min))
-    x0 = tx0 + inset
-    pw = min(tw - 2 * inset, round(ph * 3.4))
-    return x0, y1 - ph, x0 + pw, y1
-
-
-def _draw_profile(img, spec, out_w, out_h, dpi, profile, trim=None):
-    """The elevation-profile furniture (Journey Light): a DEM-sampled distance x elevation
-    strip inset into the lower-left margin. Sheet-space and projection-independent (a 2-D
-    chart), `profile` is
-    (distance_m, elev_m); a strict no-op when it is None. trim is the furniture datum
-    box (the trim box under bleed; the full sheet until then)."""
-    if profile is None:
-        return img
-    dist, elev = profile
-    ok = np.isfinite(elev)
-    if ok.sum() < 2:
-        return img
-    dist, elev = dist[ok], elev[ok]
-    x0, y0, x1, y1 = _profile_rect(spec, ImageDraw.Draw(img),
-                                   trim or (0, 0, out_w, out_h), dpi)
-    ph = y1 - y0
-    pad = max(2, round(ph * 0.12))
-    over = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(over)
-    d.rounded_rectangle([x0, y0, x1, y1], radius=max(2, round(ph * 0.08)),
-                        fill=TRACK_CASING + (232,), outline=GEO_LABEL_INK + (150,),
-                        width=max(1, round(dpi / 300)))
-    ax0, ay1 = x0 + pad, y1 - pad
-    ax1, ay0 = x1 - pad, y0 + pad
-    emin, emax = float(elev.min()), float(elev.max())
-    span = max(1.0, emax - emin)
-    dmax = max(1.0, float(dist[-1]))
-    px = ax0 + (dist / dmax) * (ax1 - ax0)
-    py = ay1 - (elev - emin) / span * (ay1 - ay0)
-    poly = [(ax0, ay1)] + list(zip(px, py)) + [(ax1, ay1)]
-    d.polygon(poly, fill=TRACK_INK + (190,))
-    d.line(list(zip(px, py)), fill=GEO_LABEL_INK + (255,), width=max(1, round(dpi / 200)),
-           joint="curve")
-    si = int(np.argmax(elev))                                   # the summit tick
-    d.line([(px[si], py[si]), (px[si], ay0)], fill=GEO_LABEL_INK + (140,),
-           width=max(1, round(dpi / 300)))
-    fnt = _font(max(8, round(ph * 0.16)))
-    # feet, not metres: the cartouche speaks MI (render.NICE_MILES), and a mixed-
-    # units sheet was the red-team's recorded product gap.
-    top_lbl = f"{round(emax * 3.28084):,} ft"
-    bot_lbl = f"{round(emin * 3.28084):,} ft"
-    d.text((ax0, ay0 - round(ph * 0.02)), top_lbl, font=fnt,
-           fill=GEO_LABEL_INK + (255,))
-    d.text((ax0, ay1 - round(ph * 0.20)), bot_lbl, font=fnt,
-           fill=GEO_LABEL_INK + (200,))
-    if img.mode == "RGBA":
-        img.alpha_composite(over)
-    else:
-        rgba = img.convert("RGBA")
-        rgba.alpha_composite(over)
-        img.paste(rgba.convert(img.mode))
-    return img
-
-def _panel_mark_rects(spec, d, frames, dpi):
-    """The plate of each panel mark (`2 / 3`), in the lower right corner of its
-    panel: [(x0, y0, x1, y1)] in pixels, right and bottom exclusive, as the keep-out
-    reads a box. The credit line's size, the body face."""
-    fdpi = dpi * _furniture_scale(spec)
-    font = _font(max(7, round(_pt_to_px(spec.label_pt * 0.62, fdpi))))
-    inset = round(TITLE_INSET_IN * fdpi)
-    rects = []
-    for k, (x0, y0, x1, y1) in enumerate(frames):
-        l, t, r, b = d.textbbox((0, 0), f"{k + 1} / {len(frames)}", font=font)
-        pad = max(2, round((b - t) * 0.3))
-        rects.append((x1 - inset - (r - l) - 2 * pad, y1 - inset - (b - t) - 2 * pad,
-                      x1 - inset, y1 - inset))
-    return rects
-
-
-def _draw_panel_marks(img, spec, frames, dpi):
-    """`1 / 3`, `2 / 3`, `3 / 3`: a loose panel can be named and hung in order."""
-    d = ImageDraw.Draw(img, "RGBA")
-    fdpi = dpi * _furniture_scale(spec)
-    font = _font(max(7, round(_pt_to_px(spec.label_pt * 0.62, fdpi))))
-    for k, (x0, y0, x1, y1) in enumerate(_panel_mark_rects(spec, d, frames, dpi)):
-        text = f"{k + 1} / {len(frames)}"
-        l, t, r, b = d.textbbox((0, 0), text, font=font)
-        pad = max(2, round((b - t) * 0.3))
-        d.rectangle([x0, y0, x1 - 1, y1 - 1], fill=LABEL_PLATE + (235,))
-        d.text((x0 + pad - l, y0 + pad - t), text, fill=LABEL_INK + (255,), font=font)
-    return img
-
-
 def _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=False,
                     profile=None, paint=None, trim=None, watermark_text="PROOF"):
     """The layers ABOVE the route, identical across time-lapse frames: markers, photos,
-    keyline, compass, title block, and the optional proof watermark. Returns RGB.
-    `paint` is the grown paint-spec whose crop maps to the canvas
-    (ground-anchored markers/photos read it); `trim` is the trim box all furniture
-    measures from. Both default to the no-bleed identity (paint = spec, trim = the
-    full canvas), so a pre-feature poster is byte-identical.
-    On a set the furniture is placed in panel 1, and each panel gets a keyline, a mark
-    and the watermark."""
+    keyline, compass, title block, and the optional proof watermark. Returns RGB."""
     if paint is None:
         paint = spec
-    tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
-    ftrim = panel_geo.furniture_trim_px(spec, dpi, (tx0, ty0, tx1, ty1))
-    frames = panel_geo.frame_rects_px(spec, dpi, (tx0, ty0, tx1, ty1))
+    canvas = Canvas(paint.crop, out_w, out_h, dpi)
+    trim_box = Box(*trim) if trim is not None else canvas.box
+    ftrim = Box(*panel_geo.furniture_trim_px(spec, dpi, trim_box))
+    frames = [Box(*r) for r in panel_geo.frame_rects_px(spec, dpi, trim_box)]
     img = _draw_markers(img, paint, lum, out_w, out_h, dpi)
     img = _draw_photos(img, paint, out_w, out_h, dpi,   # personal photos: the top layer
-                       trim=(tx0, ty0, tx1, ty1), sheet=spec)
+                       trim=trim_box, sheet=spec)
+    corner = furniture.stack(spec, canvas, ftrim)
     if spec.profile:
-        img = _draw_profile(img, spec, out_w, out_h, dpi, profile, trim=ftrim)
+        img = furniture.draw_profile(
+            img, canvas, furniture.profile_rect(spec, canvas, ftrim, corner), profile)
     if spec.keyline:
         for frame in frames:
-            img = _draw_keyline(img, out_w, out_h, dpi, trim=frame)
-    img = _draw_compass(img, spec, out_w, out_h, dpi, trim=ftrim)  # above title
-    img = _draw_title_block(img, spec, out_w, out_h, dpi, trim=ftrim)
+            img = furniture.draw_keyline(img, canvas, frame)
+    img = furniture.draw_compass(img, corner)
+    img = furniture.draw_title_block(img, corner)
     if panel_geo.is_set(spec):
-        img = _draw_panel_marks(img, spec, frames, dpi)
+        img = furniture.draw_panel_marks(img, furniture.panel_marks(spec, canvas, frames))
     if watermark:
-        # scale to each printed piece (the old fixed 120 px offset + default font was
-        # invisible at poster sizes) and center properly; translucent so the proof
-        # stays readable. Upper third, not dead center: starter_crop centers the
-        # journey mid-sheet, and the mark was parking on the corridor being judged.
         d = ImageDraw.Draw(img, "RGBA")
         for fx0, fy0, fx1, fy1 in frames:
             tw, th = fx1 - fx0, fy1 - fy0
-            wm_font = _font(max(24, round(tw * 0.09)))
+            wm_font = fonts.font(max(24, round(tw * 0.09)))
             l, t, rt, b = d.textbbox((0, 0), watermark_text, font=wm_font)
             d.text((fx0 + (tw - (rt - l)) / 2 - l, fy0 + th * 0.24 - t), watermark_text,
                    fill=(255, 255, 255, 80), font=wm_font)

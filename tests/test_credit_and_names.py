@@ -80,9 +80,11 @@ def test_year_span_relocated_to_spec():
     assert year_span([None, None]) == ""
     assert year_span(None) == ""
 
-def test_render_year_span_delegates_to_spec():
-    s = _spec(track_days=["2023-01-01", "2025-12-31"])
-    assert render._year_span(s) == year_span(s.track_days) == "2023–2025"
+def test_stats_line_uses_spec_year_span():
+    from app import furniture
+    s = _spec(edition=2, track_days=["2023-01-01", "2025-12-31"])
+    assert year_span(s.track_days) == "2023–2025"
+    assert furniture.stats_line(s).startswith("EDITION 2 · 2023–2025")
 
 def test_year_span_ignores_non_ascii_digits():
     # str.isdigit() accepts Unicode digits ('٢٠٢٣'.isdigit() is True), but those are
@@ -228,27 +230,31 @@ def test_credit_text_bounds_rejected():
 # ---- unit: the cartouche grows a credit row ----
 
 def test_title_block_metrics_grow_when_credit_present():
-    d = ImageDraw.Draw(Image.new("RGBA", (100, 100)), "RGBA")
+    from app import furniture
+    from app.canvas import Canvas
     s0 = _spec(title_text="Eagle Lake")
     s1 = _spec(title_text="Eagle Lake", credit_text=LASSEN_CREDIT)
-    m0 = render._title_block_metrics(s0, d, dpi=96)
-    m1 = render._title_block_metrics(s1, d, dpi=96)
-    assert m1["bh"] > m0["bh"], "credit row did not add height to the plate"
-    assert m1["credit"] == LASSEN_CREDIT.upper()          # tracked caps, like the stats
+    c0, c1 = Canvas.of(s0, 96), Canvas.of(s1, 96)
+    m0 = furniture.stack(s0, c0, c0.box).cartouche
+    m1 = furniture.stack(s1, c1, c1.box).cartouche
+    assert m1.box.height > m0.box.height, "credit row did not add height to the plate"
+    assert m1.sublines[-1][0].text == LASSEN_CREDIT.upper()  # tracked caps, like the stats
 
 def test_credit_paints_only_inside_a_title_block():
+    from app import furniture
+    from app.canvas import Canvas
     w = h = 500
     blank = lambda: Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    with_credit = render._draw_title_block(
-        blank(), _spec(title_text="Eagle Lake", credit_text="Terrain USGS 3DEP"),
-        w, h, dpi=96)
-    without = render._draw_title_block(
-        blank(), _spec(title_text="Eagle Lake"), w, h, dpi=96)
+    s_cr = _spec(title_text="Eagle Lake", credit_text="Terrain USGS 3DEP")
+    s_no = _spec(title_text="Eagle Lake")
+    s_cl = _spec(title_text="", credit_text="Terrain USGS 3DEP")
+    c = Canvas(s_cr.crop, w, h, 96)
+    with_credit = furniture.draw_title_block(blank(), furniture.stack(s_cr, c, c.box))
+    without = furniture.draw_title_block(blank(), furniture.stack(s_no, c, c.box))
     assert not np.array_equal(np.asarray(with_credit), np.asarray(without))
     # no title block (clean mode) -> no credit painted, the sheet is untouched
     base = np.asarray(blank().convert("RGB"))
-    clean = render._draw_title_block(
-        blank(), _spec(title_text="", credit_text="Terrain USGS 3DEP"), w, h, dpi=96)
+    clean = furniture.draw_title_block(blank(), furniture.stack(s_cl, c, c.box))
     assert np.array_equal(base, np.asarray(clean.convert("RGB")))
 
 

@@ -797,13 +797,15 @@ def _sheet_dpi(spec: CompositionSpec, image_size: tuple) -> float:
 
 def _profile_strip(spec: CompositionSpec, image_size: tuple, dpi: float) -> tuple | None:
     """(x0, y0, x1, y1) in sheet pixels of the elevation-profile strip, from the
-    painter's own geometry (render._profile_rect, never a copy), or None when the spec
+    painter's own geometry (furniture.profile_rect, never a copy), or None when the spec
     draws no strip."""
-    from PIL import ImageDraw
+    from app import furniture
+    from app.canvas import Canvas
     if not spec.profile:
         return None
-    return tuple(render._profile_rect(spec, ImageDraw.Draw(Image.new("RGB", (1, 1))),
-                                      (0, 0, image_size[0], image_size[1]), dpi))
+    canvas = Canvas(spec.crop, image_size[0], image_size[1], dpi)
+    corner = furniture.stack(spec, canvas, canvas.box)
+    return tuple(furniture.profile_rect(spec, canvas, canvas.box, corner))
 
 
 def _stories(out_dir, region, story, dpi=None):

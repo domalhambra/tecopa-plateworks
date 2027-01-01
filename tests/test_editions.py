@@ -108,18 +108,22 @@ def _spec(**kw):
     return CompositionSpec(**base)
 
 def test_stats_line_edition_one_has_no_edition_prefix():
-    line = render._stats_line(_spec(edition=1), 300)
+    from app import furniture
+    line = furniture.stats_line(_spec(edition=1))
     assert "EDITION" not in line
 
 def test_stats_line_edition_two_prepends_edition_and_year_span():
-    line = render._stats_line(
-        _spec(edition=3, track_days=["2024-06-01", "2026-07-04"]), 300)
+    from app import furniture
+    line = furniture.stats_line(
+        _spec(edition=3, track_days=["2024-06-01", "2026-07-04"]))
     assert line.startswith("EDITION 3 · 2024–2026")
 
 def test_year_span_single_year_and_undated():
-    assert render._year_span(_spec(track_days=["2024-06-01", "2024-09-01"])) == "2024"
-    assert render._year_span(_spec(track_days=[None, None])) == ""
-    line = render._stats_line(_spec(edition=2, track_days=[None]), 300)
+    from app import furniture
+    from app.spec import year_span
+    assert year_span(["2024-06-01", "2024-09-01"]) == "2024"
+    assert year_span([None, None]) == ""
+    line = furniture.stats_line(_spec(edition=2, track_days=[None]))
     assert line.startswith("EDITION 2") and "·" in line  # edition present, no year token
 
 

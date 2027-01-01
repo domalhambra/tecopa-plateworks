@@ -2,7 +2,7 @@
 """The per-role font seam: naming a role must not move a pixel until a role is bound."""
 import pytest
 
-from app import render
+from app import fonts, render
 
 
 def test_an_unbound_role_is_the_very_same_font_object(monkeypatch):
@@ -10,14 +10,14 @@ def test_an_unbound_role_is_the_very_same_font_object(monkeypatch):
     # host may hold only Georgia (CI only DejaVu) -- the one portable assertion is that
     # an unbound role and the plain call share a cache entry, and therefore an FT_Face.
     monkeypatch.delenv("TECOPA_FONT", raising=False)
-    plain = render._font(24)
-    for role in render.TYPE_ROLES:
-        assert render._font(24, role) is plain, f"unbound role {role!r} must share the chain"
+    plain = fonts.font(24)
+    for role in fonts.ROLES:
+        assert fonts.font(24, role) is plain, f"unbound role {role!r} must share the chain"
 
 
 def test_an_unknown_role_is_refused():
     with pytest.raises(ValueError):
-        render._font(24, "cartouche")      # not in TYPE_ROLES -- a typo, not a feature
+        fonts.font(24, "cartouche")      # not in ROLES -- a typo, not a feature
 
 
 def test_a_bound_role_wins_over_the_sheet_wide_face(monkeypatch):
@@ -27,14 +27,14 @@ def test_a_bound_role_wins_over_the_sheet_wide_face(monkeypatch):
     monkeypatch.delenv("TECOPA_FONT", raising=False)
     monkeypatch.setenv("TECOPA_FONT_POINT", "Georgia.ttf")
     monkeypatch.setenv("TECOPA_FONT_AREA", "ThisFaceDoesNotExist.ttf")   # -> fallback chain
-    assert render._font(24, "point") is not render._font(24, "area")
+    assert fonts.font(24, "point") is not fonts.font(24, "area")
 
 
 def test_rebinding_a_role_is_not_served_from_the_cache(monkeypatch):
     monkeypatch.setenv("TECOPA_FONT_POINT", "Georgia.ttf")
-    first = render._font(24, "point")
+    first = fonts.font(24, "point")
     monkeypatch.setenv("TECOPA_FONT_POINT", "AlsoNotAFace.ttf")
-    assert render._font(24, "point") is not first
+    assert fonts.font(24, "point") is not first
 
 
 def _capture_curved(monkeypatch):
@@ -86,9 +86,9 @@ def test_size_scale_is_unity_when_unbound(monkeypatch):
     for var in list(__import__("os").environ):
         if var.startswith("TECOPA_FONT"):
             monkeypatch.delenv(var, raising=False)
-    for role in render.TYPE_ROLES:
-        assert render._size_scale(role, caps=False) == 1.0
-        assert render._size_scale(role, caps=True) == 1.0
+    for role in fonts.ROLES:
+        assert fonts.size_scale(role, caps=False) == 1.0
+        assert fonts.size_scale(role, caps=True) == 1.0
 
 
 def test_size_scale_matches_register_metrics(monkeypatch):
@@ -99,9 +99,9 @@ def test_size_scale_matches_register_metrics(monkeypatch):
         def __init__(self, h): self.h = h
         def getbbox(self, ch): return (0, 0, 60, self.h)
     monkeypatch.setenv("TECOPA_FONT_POINT", "SomeFace.otf")
-    monkeypatch.setattr(render, "_font_at",
+    monkeypatch.setattr(fonts, "font_at",
                         lambda face, size: Fake(54 if face else 48))   # taller x-height
-    assert render._size_scale("point", caps=False) == pytest.approx(48 / 54)
+    assert fonts.size_scale("point", caps=False) == pytest.approx(48 / 54)
 
 
 def test_each_label_kind_asks_for_its_own_role(monkeypatch):
@@ -111,8 +111,8 @@ def test_each_label_kind_asks_for_its_own_role(monkeypatch):
     # passes no lakes -- and that is fine; hydro routing shares the same code path.)
     from tests.test_labels import _spec, _labels_for
     asked = []
-    real = render._font
-    monkeypatch.setattr(render, "_font",
+    real = fonts.font
+    monkeypatch.setattr(fonts, "font",
                         lambda size, role="body": (asked.append(role), real(size, role))[1])
     spec = _spec(labels=True)
     render.rasterize(spec, dpi=96, region_dir="regions/lassen_ca",

@@ -49,14 +49,14 @@ def _seam_labels(spec):
 
 
 def test_each_panel_is_the_matching_window_of_the_unbroken_sheet():
-    from PIL import Image, ImageDraw
+    from app import furniture
+    from app.canvas import Box, Canvas
     as_set = _spec(2, 2.0)
     unbroken = _spec(1, 2.0)
     a, b = _render(as_set).copy(), _render(unbroken).copy()
     assert a.shape == b.shape
-    frames = panels.panel_rects_px(as_set, DPI)
-    d = ImageDraw.Draw(Image.new("RGBA", (a.shape[1], a.shape[0])))
-    marks = render._panel_mark_rects(as_set, d, frames, DPI)
+    frames = [Box(*r) for r in panels.panel_rects_px(as_set, DPI)]
+    marks = [m.box for m in furniture.panel_marks(as_set, Canvas.of(as_set, DPI), frames)]
     assert any((a[my0:my1, mx0:mx1] != b[my0:my1, mx0:mx1]).any()
                for mx0, my0, mx1, my1 in marks)      # the mark is there to leave out
     for mx0, my0, mx1, my1 in marks:

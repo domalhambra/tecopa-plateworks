@@ -103,7 +103,8 @@ def test_curved_plan_follows_a_diagonal_spine():
     import math
     from PIL import Image, ImageDraw
     d = ImageDraw.Draw(Image.new("RGBA", (400, 400)))
-    font = render._font(22)
+    from app import fonts
+    font = fonts.font(22)
     poly = [(40, 360), (200, 200), (360, 40)]           # up-right diagonal
     plan = render._curved_plan(d, poly, "RANGE", font, 3, 2, 10)
     assert plan is not None
@@ -116,14 +117,16 @@ def test_curved_plan_follows_a_diagonal_spine():
 def test_curved_plan_falls_back_when_path_too_short():
     from PIL import Image, ImageDraw
     d = ImageDraw.Draw(Image.new("RGBA", (200, 200)))
-    font = render._font(22)
+    from app import fonts
+    font = fonts.font(22)
     assert render._curved_plan(d, [(0, 0), (6, 0)], "LONGRANGENAME", font, 3, 2, 5) is None
 
 def test_reading_direction_flips_leftward_spines():
     # a spine pointing left is reversed so glyphs stay upright and read left-to-right
     from PIL import Image, ImageDraw
     d = ImageDraw.Draw(Image.new("RGBA", (400, 200)))
-    font = render._font(22)
+    from app import fonts
+    font = fonts.font(22)
     glyphs, _ = render._curved_plan(d, [(360, 100), (40, 100)], "ABCD", font, 2, 2, 5)
     xs = [cx for _, cx, _, _ in glyphs]
     assert xs[-1] > xs[0], "leftward spine should have been flipped to read +x"
@@ -135,7 +138,8 @@ def test_reading_direction_reads_the_glyph_span_not_the_whole_spine():
     import math
     from PIL import Image, ImageDraw
     d = ImageDraw.Draw(Image.new("RGBA", (600, 200)))
-    font = render._font(22)
+    from app import fonts
+    font = fonts.font(22)
     # a zigzag: long leftward arm, rightward middle (where the text lands), long leftward arm
     poly = [(500, 0), (100, 0), (100, 40), (500, 40), (500, 80), (100, 80)]
     glyphs, _ = render._curved_plan(d, poly, "RANGE", font, 3, 2, 10)
@@ -150,7 +154,8 @@ def test_near_vertical_spine_reads_top_to_bottom():
     # bottom-to-top, whichever way the digitised spine happens to run.
     from PIL import Image, ImageDraw
     d = ImageDraw.Draw(Image.new("RGBA", (200, 500)))
-    font = render._font(22)
+    from app import fonts
+    font = fonts.font(22)
     glyphs, _ = render._curved_plan(d, [(100, 440), (100, 40)], "RANGE", font, 3, 2, 10)
     ys = [cy for _, _, cy, _ in glyphs]
     assert ys[-1] > ys[0], f"upward spine should read top-to-bottom: {ys}"
@@ -161,7 +166,8 @@ def test_hairpin_spine_falls_back_to_a_straight_label():
     # rescues a hairpin; the caller's straight centered label is the only right answer.
     from PIL import Image, ImageDraw
     d = ImageDraw.Draw(Image.new("RGBA", (600, 300)))
-    font = render._font(22)
+    from app import fonts
+    font = fonts.font(22)
     poly = [(100, 100), (400, 100), (400, 140), (100, 140)]      # out and back
     assert render._curved_plan(d, poly, "RANGE", font, 3, 2, 10) is None
 
