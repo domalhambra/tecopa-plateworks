@@ -6,15 +6,15 @@ import numpy as np
 import rasterio
 from rasterio.windows import from_bounds
 from rasterio.enums import Resampling
-from scipy.ndimage import distance_transform_edt, gaussian_filter
+from scipy.ndimage import gaussian_filter
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
 from app.spec import CompositionSpec, OffDemError, year_span as spec_year_span
-from app.relief import (shaded_relief, TEXTURE_RADIUS_M, VALLEY_RADIUS_M,
-                        _fill_nan, _resize_to, _bands, _fits)
-from app import provenance, route, serialize
+from app.relief import shaded_relief, TEXTURE_RADIUS_M, VALLEY_RADIUS_M
+from app import contours, provenance, route, serialize, water
 from app.canvas import Canvas
 from app import panels as panel_geo
 from app.route import TERMINUS_INK, TERMINUS_RING, TRACK_CASING, TRACK_INK
+from app.water import WATER_FILL
 
 MARGIN_FRAC = 0.06   # read a little past the crop so shadows entering the frame are correct
 # Fabricated-terrain guard (invariant 5 / red-team V1-1): if more than this fraction
@@ -27,73 +27,6 @@ MAX_OFFDEM_NAN_FRAC = 0.01
 # coverage verdict (invariant 1). Measuring on the DPI-scaled render window let a crop
 # marginally overhanging the DEM pass the proof yet be rejected at the final.
 OFFDEM_PROBE_PX = 384
-
-# ---- water cartography: lakes filled flat, rivers as order-weighted lines ----
-WATER_FILL = (104, 128, 134)    # muted slate-blue, sits with the earthy palette
-WATER_SHORELINE = (74, 96, 102) # a touch darker for the lake edge
-SHORELINE_PT = 0.5              # shoreline width in POINTS (DPI-scaled, never raw px)
-RIVER_COLOR = (92, 118, 126)
-RIVER_BASE_PT = 0.7             # width of an order-3 river, in points
-RIVER_STEP_PT = 0.5             # extra width per stream order above 3
-RIVER_MAX_PT = 3.0
-# ---- the lake depth vignette (spec.water_depth, v1.14) ----------------------------
-# Imhof's lake treatment: a pale littoral shelf at the shore grading to denser open
-# water. There is no bathymetry to read -- 3DEP returns the water SURFACE of a natural
-# lake, flat -- so the depth is synthesized from distance-to-shore, the standard
-# cartographic substitute. What it buys is SHAPE: the pale band traces every bay and
-# drowned ridge, which a flat chip of colour throws away.
-WATER_SHALLOW = (150, 174, 178)  # littoral shelf, paler and warmer than the open water
-WATER_DEEP = (70, 96, 112)       # open water: cooler and denser than the flat fill
-VIGNETTE_REACH_M = 900.0         # GROUND distance over which shelf -> deep completes
-VIGNETTE_GAMMA = 0.75            # < 1 holds the pale band tight against the shore
-# The distance transform runs on a decimated grid at this CONSTANT ground resolution.
-# Two reasons, and the second is the load-bearing one: a float64 EDT over a 300 dpi
-# 18x24 sheet (39 Mpx) is 311 MB, and -- because the grid is a fixed ground size rather
-# than a fixed pixel count -- the proof and the final measure distance on the SAME grid,
-# so the vignette is dpi-stable by construction. This is exactly the argument
-# `relief._blur` makes for wide kernels (decimate, work small, resample back): the
-# field is a smooth gradient over ~900 m, so it carries almost no information at the
-# sheet's own sampling rate.
-VIGNETTE_GRID_M = 40.0
-# ---- dry lakes (spec.dry_lakes, v1.14) --------------------------------------------
-# A playa is not water and must never be drawn as water -- filling NHD's ftype 361 blue
-# is what put 874 km2 of fictional lake across elko_bonneville, half of it in one
-# 491 km2 sheet of Bonneville salt. It is a dry alkali pan, and the
-# cartographic convention for one is a STIPPLE: a pale salt ground carrying a fine
-# speckle, edged with a broken line rather than a shoreline, so it reads as ground you
-# could walk on and not as a lake.
-PLAYA_FILL = (236, 231, 219)     # salt ground: warm, pale, a shade off the paper
-PLAYA_SPECK = (176, 166, 148)    # the speckle: dusty, low-contrast, never black
-PLAYA_FILL_ALPHA = 0.55          # let the pan's own relief read through the ground
-PLAYA_SPECK_ALPHA = 0.5
-PLAYA_SPECK_COVER = 0.30         # fraction of stipple cells that carry a dot
-# The stipple is a SCREEN, not a terrain texture: it stands for "salt ground", it does
-# not depict features 70 m apart. So its cell is a PAPER size (invariant 2), the way a
-# printed screen tint has a fixed ruling whatever the map's scale.
-#
-# It was a ground size (70 m) until a real 300 dpi final was finally looked at. Ground
-# anchoring is dpi-stable, which is what the tests checked, but it is not SCALE-stable:
-# the same 70 m cell prints at 0.59 mm on the tightest crop the zoom cap allows and at
-# 0.06 mm on a corridor-scale plate -- a 10x swing from coarse checkerboard to nothing.
-# A paper-anchored lattice is BOTH, because floor(x_px / cell_px) == floor(x_pt /
-# cell_pt) identically: the proof and the final put the same dots at the same places on
-# the sheet, and every crop reads at one density.
-#
-# relief.MOTTLE_CELL_M stays in ground metres and is NOT the precedent here -- it is a
-# 6% luminance wobble, invisible as blocks. A screen that is meant to be seen cannot
-# hide its lattice the same way, which is why these dots are round and jittered inside
-# their cells rather than filling them.
-PLAYA_SPECK_CELL_PT = 2.2        # stipple ruling, points (~0.78 mm on the sheet)
-PLAYA_SPECK_R_PT = 0.42          # dot radius, points -- a dot, never a filled cell
-PLAYA_SPECK_JITTER = 0.7         # how far a dot may wander inside its cell (0..1)
-PLAYA_EDGE_PT = 0.5              # broken edge weight, points
-PLAYA_DASH_PT = 3.0              # ink length of one dash, points
-PLAYA_GAP_PT = 2.4               # gap between dashes, points
-# The edge needs its OWN ink. It used to borrow PLAYA_SPECK, which is chosen to sit
-# quietly against the fill -- and that put it almost exactly midway between the pale pan
-# and the olive ground it separates, so at 300 dpi the broken edge read as an
-# antialiasing seam and vanished. A boundary line has to be darker than BOTH sides.
-PLAYA_EDGE_INK = (108, 100, 86)
 
 # ---- named geography (GNIS labels, v1.4): terrain names from labels.json (ranges,
 # summits, passes, valleys) + water names already in hydro.json, placed with priority
@@ -1104,94 +1037,7 @@ def _draw_title_block(img, spec, out_w, out_h, dpi, trim=None):
     d.text((bx + m["bar_px"] - lw, ly), lbl, fill=LABEL_INK + (190,), font=m["bar_font"])
     return img
 
-# ---- optional furniture (v1.2, Dom): elevation contours + compass rose ----
-CONTOUR_INK = (54, 40, 30)      # the umber ink family
-CONTOUR_MINOR_OPACITY = 0.32    # visible-by-choice: the operator turned these on
-CONTOUR_INDEX_OPACITY = 0.55    # every 5th level reads a touch firmer
-CONTOUR_MINOR_PT = 0.45         # physical widths -> proof == final (invariant 2)
-CONTOUR_INDEX_PT = 0.8
 COMPASS_DIAMETER_IN = 0.85      # rose size on the sheet
-# -----------------------------------------------------------------------------
-
-CONTOUR_MAX_LINES = 26          # local-relief cap: never pack more than this across a crop
-# Scale floor (Dom): the interval must track the map's zoom, like a real topo series --
-# fine when zoomed into one valley, coarse across a whole corridor -- so lines stay
-# legible up close and don't mat into shading when zoomed out. `ground_m_per_in` is the
-# ground metres one printed inch spans (the DPI-independent zoom); the interval is held
-# to at least this fraction of it, so a 24 in sheet spanning ~3.6 km/in lands on a ~200 m
-# interval while a ~0.3 km/in valley crop drops to ~20 m. Conventional intervals only.
-CONTOUR_SCALE_FRAC = 0.05
-
-def _contour_interval(range_m, ground_m_per_in):
-    """The finest conventional interval that is (a) coarse enough for the map scale --
-    at least CONTOUR_SCALE_FRAC of the ground-per-inch, so density tracks zoom -- and
-    (b) still under the local-relief line cap. Both bounds met => readable at any zoom."""
-    floor = CONTOUR_SCALE_FRAC * ground_m_per_in
-    for iv in (5, 10, 20, 25, 50, 100, 200, 250, 500, 1000):
-        if iv >= floor and range_m / iv <= CONTOUR_MAX_LINES:
-            return iv
-    return 2000
-
-def _contour_distance(elev, interval):
-    """(distance in PIXELS to the nearest contour level, nearest level index).
-    Distance = |frac| / |gradient|, so a line drawn from it holds its screen width
-    across slopes and DPIs; flat ground (gradient ~ 0) is infinitely far from a level
-    and so draws nothing, rather than flooding a whole plateau that sits exactly on
-    one. It does not depend on the line width, so the minor and index passes share it."""
-    t = elev / float(interval)
-    f = np.abs(t - np.round(t))
-    gy, gx = np.gradient(t)
-    g = np.hypot(gx, gy)
-    del gy, gx                  # 8 bytes a pixel, dead before the next two planes
-    with np.errstate(divide="ignore", invalid="ignore"):
-        d_px = np.where(g > 1e-6, f / g, np.inf)
-    return d_px, np.round(t).astype(np.int64)
-
-def _draw_contours(rgb_u8, elev_core, dpi, ground_m_per_in):
-    """Composite elevation contours over the relief (under water/tracks): minor
-    lines at the scale-aware interval, index lines every 5th level slightly firmer."""
-    elev = _fill_nan(np.array(elev_core, dtype="float32", copy=True))
-    rng = float(elev.max() - elev.min())
-    if rng < 1.0:                              # a dead-flat crop has no contours
-        return rgb_u8
-    iv = _contour_interval(rng, ground_m_per_in)
-    # the minor and index passes differ ONLY in line width, so the distance field
-    # (two gradients + a hypot over the whole window) is computed once for both
-    d_px, levels = _contour_distance(elev, iv)
-    # Each plane below is dropped at its last reader, so the blend at the end holds
-    # the sheet and one coverage plane, not the six planes that built them (the
-    # level index alone is int64, 8 bytes a pixel).
-    del elev
-    a_minor = np.clip(1.0 - d_px / max(_pt_to_px(CONTOUR_MINOR_PT, dpi), 0.5), 0.0, 1.0)
-    a_index = np.clip(1.0 - d_px / max(_pt_to_px(CONTOUR_INDEX_PT, dpi), 0.5), 0.0, 1.0)
-    del d_px
-    is_index = (levels % 5 == 0)
-    del levels
-    alpha = np.where(is_index, a_index * CONTOUR_INDEX_OPACITY,
-                     a_minor * CONTOUR_MINOR_OPACITY)[..., None].astype(np.float32)
-    del a_minor, a_index, is_index
-    ink = np.array(CONTOUR_INK, np.float32) / 255.0
-    img = rgb_u8.astype(np.float32)        # our own float sheet; rgb_u8 is never written
-    img /= 255.0
-    # Banded (relief._bands): img * (1 - alpha) + ink * alpha is arithmetic on one
-    # pixel and its own coverage value. It runs in the sheet's buffer, where the
-    # whole-sheet form built three more RGB planes (36 bytes a pixel).
-    # (`alpha[rows]` gets no name: docs/relief-passes.md, "Memory".)
-    # Banded only when the sheet has the coverage's own rows and columns (the rule is
-    # at relief._rows). _paint_terrain always hands over a sheet and the elevation it
-    # was painted from. A direct caller's sheet of another shape (one flat colour
-    # under a field of lines) takes the whole-array expression, which builds a new
-    # array and broadcasts as it always did.
-    if _fits(alpha.shape[:2] + (3,), img):
-        for rows in _bands(img.shape[0]):
-            ib = img[rows]
-            ib *= (1 - alpha[rows])
-            ib += ink[None, None, :] * alpha[rows]
-    else:
-        img = img * (1 - alpha) + ink[None, None, :] * alpha
-    np.clip(img, 0, 1, out=img)
-    img *= 255
-    return img.astype(np.uint8)
 
 def _compass_geometry(spec, d, dpi, tx0, ty0, ty1, m):
     """(cx, cy, R, fdpi) of the rose: the one placement the painter and the keep-out
@@ -1828,297 +1674,6 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
             _tracked_text(d, (x0, y0), text, font, GEO_LABEL_INK + (255,), tracking)
     return img
 
-def _dash_polygon(d, pts, ink, width_px, dash_px, gap_px):
-    """Trace a closed ring with a broken line. The dash cycle is walked by ARC LENGTH,
-    so a dash is the same printed length wherever the ring bends -- the edge convention
-    for an intermittent feature, which is what says 'dry' before any colour does.
-
-    Every step moves `s` by at least one float. The step to the end of a dash or a gap
-    can be smaller than the spacing of floats at `s` -- the phase lands one rounding
-    short of the boundary whenever `dash_px` or the period is not an exact float, as at
-    96 and 200 dpi -- and then `s + run` IS `s`, the phase never changes, and the walk
-    never returns. The next float crosses the boundary in a step or two. Where
-    `s + run` does move, it is the step taken, so every ring that used to finish draws
-    the same dashes to the last bit."""
-    ring = list(pts) + [pts[0]]
-    period = max(1e-6, dash_px + gap_px)
-    carry = 0.0                                   # distance into the cycle at the seam
-    for (x0, y0), (x1, y1) in zip(ring, ring[1:]):
-        seg = _m.hypot(x1 - x0, y1 - y0)
-        if seg <= 0:
-            continue
-        s = 0.0
-        while s < seg:
-            phase = (carry + s) % period
-            if phase < dash_px:                   # inside a dash: draw to its end
-                run = min(dash_px - phase, seg - s)
-                t0, t1 = s / seg, (s + run) / seg
-                d.line([(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0),
-                        (x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1)],
-                       fill=ink, width=width_px)
-            else:                                 # inside a gap: skip to the next dash
-                run = period - phase
-            s = max(s + run, _m.nextafter(s, _m.inf))
-        carry = (carry + seg) % period
-
-
-def _speck_dots(px_x, px_y, spec, out_w, out_h, dpi):
-    """Which of these pixels fall inside a stipple dot. Returns a bool array the length
-    of the input, so the caller only ever pays for the pan's own pixels.
-
-    Each paper-space cell draws one round dot, jittered inside the cell, and keeps it
-    with probability PLAYA_SPECK_COVER. Jitter is what separates a stipple from a
-    checkerboard: on a bare lattice the eye reads the rows before it reads the texture.
-
-    The per-cell draw is sized from the SHEET, never from the pan's extent -- indexing a
-    pan-sized array would make cell (5,3)'s dot depend on how much of the pan happened
-    to be in frame, so the same sheet position would stipple differently on two crops."""
-    cell = max(1.0, _pt_to_px(PLAYA_SPECK_CELL_PT, dpi))
-    ix = np.floor(px_x / cell).astype(np.int32)
-    iy = np.floor(px_y / cell).astype(np.int32)
-    nx, ny = int(out_w // cell) + 2, int(out_h // cell) + 2
-    rng = np.random.default_rng(int(spec.seed) ^ 0x51A17)
-    jx, jy, keep = rng.random((3, ny, nx), dtype=np.float32)
-    # centre + jitter, in cells; PLAYA_SPECK_JITTER=0 would pin every dot mid-cell
-    off = 0.5 + (jx[iy, ix] - 0.5) * PLAYA_SPECK_JITTER
-    dx = (ix + off) * cell - px_x
-    off = 0.5 + (jy[iy, ix] - 0.5) * PLAYA_SPECK_JITTER
-    dy = (iy + off) * cell - px_y
-    r = max(0.5, _pt_to_px(PLAYA_SPECK_R_PT, dpi))
-    return (keep[iy, ix] < PLAYA_SPECK_COVER) & (dx * dx + dy * dy <= r * r)
-
-
-def _draw_playa(img, playa, spec, out_w, out_h, dpi):
-    """Stipple the plate's dry lakes: a pale salt ground, a fine seeded speckle, and a
-    broken edge. Never a fill and never blue -- a playa is ground, not water.
-
-    The speckle is a PAPER-space screen (PLAYA_SPECK_CELL_PT), so the sheet reads at one
-    stipple density whatever the crop's scale, and the proof and the final put the same
-    dots in the same places -- the cell index floor(px / cell_px) is identically
-    floor(pt / cell_pt), so dpi drops out. The pattern is drawn from `spec.seed` like
-    `relief.grain`, so it is deterministic. Composites over the selected pixels only,
-    for the reason `_draw_lake_vignette` records."""
-    rings = []
-    for pan in (playa or {}).get("playas", []):
-        pts = [_crs_to_px(x, y, spec.crop, out_w, out_h)
-               for x, y, *_ in (pan.get("coords") or [])]
-        if len(pts) >= 3:
-            rings.append(pts)
-    if not rings:
-        return img
-    full = Image.new("1", (out_w, out_h), 0)
-    fd = ImageDraw.Draw(full)
-    for pts in rings:
-        fd.polygon(pts, fill=1)
-    mask = np.asarray(full, dtype=bool)
-    if not mask.any():
-        return img
-    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
-    arr = np.array(rgba)
-    pan_y, pan_x = np.nonzero(mask)          # the pan's pixels, and nothing else: every
-    speck = _speck_dots(pan_x, pan_y, spec, out_w, out_h, dpi)   # O(pan), not O(sheet)
-    for sel, colour, alpha in (((pan_y, pan_x), PLAYA_FILL, PLAYA_FILL_ALPHA),
-                               ((pan_y[speck], pan_x[speck]), PLAYA_SPECK,
-                                PLAYA_SPECK_ALPHA)):
-        if not len(sel[0]):
-            continue
-        px = arr[sel][:, :3].astype("float32")
-        px *= (1.0 - alpha)
-        px += np.array(colour, "float32")[None, :] * alpha
-        chunk = arr[sel]
-        chunk[:, :3] = np.clip(px, 0, 255).astype("uint8")
-        arr[sel] = chunk
-    img = Image.fromarray(arr, "RGBA")
-    d = ImageDraw.Draw(img, "RGBA")
-    for pts in rings:
-        _dash_polygon(d, pts, PLAYA_EDGE_INK + (255,),
-                      max(1, round(_pt_to_px(PLAYA_EDGE_PT, dpi))),
-                      _pt_to_px(PLAYA_DASH_PT, dpi), _pt_to_px(PLAYA_GAP_PT, dpi))
-    return img
-
-
-def _draw_lake_vignette(img, hydro, spec, out_w, out_h, depth):
-    """Composite the depth-graded lake body. `depth` (spec.water_depth) scales the
-    grade AWAY FROM the flat fill, so the knob interpolates WATER_FILL -> the graded
-    colour: at 0 the pixels are the flat fill exactly, which is what makes the knob a
-    strict no-op at its default (the caller skips this entirely, so that path is
-    literally untouched). The 235 alpha is unchanged, so the lakebed relief still
-    ghosts through at every setting.
-
-    Composites over the SELECTED PIXELS ONLY, never over full-sheet planes. Water is a
-    few percent of a sheet -- 2.9% on the plate this was measured against -- so the
-    obvious form (`graded = lerp(...)` shaped like the whole sheet, blended under a
-    full-sheet alpha) allocates gigabytes to paint almost nothing: 2216 MB and 23.7 s
-    on a 300 dpi 18x24. Selecting first makes every array N x 3 where N is the water
-    pixel count, which is the same lesson `looks._soft_light` carries about in-place
-    compositing, applied to a layer that is mostly empty. Measured after: 506 MB and
-    7.5 s on that sheet, and what remains is the sheet buffers any compositor pays
-    (the uint8 RGBA copy and the depth field), not the blend."""
-    mask, t = _lake_depth_field(hydro, spec, out_w, out_h)
-    n = int(mask.sum())
-    if not n:
-        return img
-    # already-RGBA is the only caller today; convert() would copy the sheet a second
-    # time for nothing on a plane this size
-    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
-    arr = np.array(rgba)                         # one writable uint8 buffer
-    tv = t[mask].astype("float32")[:, None]      # (N, 1) -- the only field we keep
-    del t
-    shallow = np.array(WATER_SHALLOW, "float32")[None, :]
-    deep = np.array(WATER_DEEP, "float32")[None, :]
-    flat = np.array(WATER_FILL, "float32")[None, :]
-    graded = shallow * (1.0 - tv) + deep * tv    # (N, 3)
-    graded *= depth
-    graded += flat * (1.0 - depth)
-    a = 235.0 / 255.0                            # scalar: the mask already selected
-    px = arr[mask][:, :3].astype("float32")
-    px *= (1.0 - a)
-    px += graded * a
-    np.clip(px, 0, 255, out=px)
-    sel = arr[mask]
-    sel[:, :3] = px.astype("uint8")
-    arr[mask] = sel
-    return Image.fromarray(arr, "RGBA")
-
-
-def _lake_polygons_px(hydro, spec, out_w, out_h):
-    """Every lake ring as an output-pixel point list. One place, so
-    the fill, the depth field and the shoreline can never disagree about where a lake
-    is (they are drawn from this list in that order)."""
-    out = []
-    for lake in hydro.get("lakes", []):
-        # tolerate missing key + 3-tuple (z) coords, matching what the baker emits
-        pts = [_crs_to_px(x, y, spec.crop, out_w, out_h)
-               for x, y, *_ in (lake.get("coords") or [])]
-        if len(pts) >= 3:
-            out.append(pts)
-    return out
-
-
-def _lake_depth_field(hydro, spec, out_w, out_h):
-    """`(mask, t)` for the sheet's lakes: `mask` is True on water, `t` is 0 at the
-    shoreline rising to 1 at VIGNETTE_REACH_M inside it -- the synthesized depth the
-    vignette grades along.
-
-    The distance transform runs on a grid decimated to VIGNETTE_GRID_M of GROUND, then
-    resamples up: bounded memory, and dpi-stable because both a proof and a final
-    measure on the same ground grid (see VIGNETTE_GRID_M)."""
-    polys = _lake_polygons_px(hydro or {}, spec, out_w, out_h)
-    if not polys:
-        z = np.zeros((out_h, out_w), dtype="float32")
-        return z.astype(bool), z
-    gpp = (spec.crop[2] - spec.crop[0]) / out_w          # ground metres per output px
-    k = max(1.0, VIGNETTE_GRID_M / gpp)                  # decimation factor
-    sw, sh = max(2, int(round(out_w / k))), max(2, int(round(out_h / k)))
-    small = Image.new("1", (sw, sh), 0)
-    sd = ImageDraw.Draw(small)
-    for pts in polys:
-        sd.polygon([(x * sw / out_w, y * sh / out_h) for x, y in pts], fill=1)
-    m_small = np.asarray(small, dtype=bool)
-    if not m_small.any():                                # water thinner than one cell
-        z = np.zeros((out_h, out_w), dtype="float32")
-        return z.astype(bool), z
-    # distance in SMALL cells -> ground metres, via that grid's own resolution
-    grid_m = (spec.crop[2] - spec.crop[0]) / sw
-    t_small = (distance_transform_edt(m_small).astype("float32") * grid_m)
-    t_small /= VIGNETTE_REACH_M
-    np.clip(t_small, 0.0, 1.0, out=t_small)
-    t_small **= VIGNETTE_GAMMA
-    t = _resize_to(t_small, (out_h, out_w)).astype("float32")
-    np.clip(t, 0.0, 1.0, out=t)
-    # the MASK is drawn at full resolution: the shoreline is a crisp edge and must not
-    # inherit the decimated grid's staircase, even though the gradient inside may.
-    full = Image.new("1", (out_w, out_h), 0)
-    fd = ImageDraw.Draw(full)
-    for pts in polys:
-        fd.polygon(pts, fill=1)
-    mask = np.asarray(full, dtype=bool)
-    t *= mask
-    return mask, t
-
-
-def _draw_hydro(img, hydro, spec, out_w, out_h, dpi):
-    """Composite baked water over the relief: lakes filled (flat, or depth-graded when
-    spec.water_depth > 0), rivers as order-weighted lines. All widths in physical
-    units."""
-    if not hydro:
-        return img
-    depth = float(np.clip(getattr(spec, "water_depth", 0.0), 0.0, 1.0))
-    if depth > 0:
-        img = _draw_lake_vignette(img, hydro, spec, out_w, out_h, depth)
-    d = ImageDraw.Draw(img, "RGBA")
-    sw = max(1, round(_pt_to_px(SHORELINE_PT, dpi)))
-    for pts in _lake_polygons_px(hydro, spec, out_w, out_h):
-        if depth > 0:
-            # the graded body is already composited; only the shoreline is left to ink
-            d.polygon(pts, fill=None, outline=WATER_SHORELINE + (255,), width=sw)
-        else:
-            # 235 alpha, not opaque: a whisper of the lakebed relief ghosts through, so
-            # lakes sit IN the toothy sheet instead of reading as flat vinyl stickers
-            # (red-team beauty finding). The shoreline stays crisp at full ink.
-            d.polygon(pts, fill=WATER_FILL + (235,), outline=WATER_SHORELINE + (255,), width=sw)
-    for r in hydro.get("rivers", []):
-        pts = [_crs_to_px(x, y, spec.crop, out_w, out_h)
-               for x, y, *_ in (r.get("coords") or [])]
-        if len(pts) >= 2:
-            _draw_river(d, pts, r.get("order", 3), dpi)
-    return img
-
-
-def _river_width_pt(order):
-    """The drawn width of a stream of Horton-Strahler `order`, in points."""
-    return min(RIVER_MAX_PT, RIVER_BASE_PT + RIVER_STEP_PT * max(0, order - 3))
-
-
-def _river_taper_pt(order):
-    """`(upstream_pt, downstream_pt)` for a reach of this order.
-
-    A reach enters at the width of the order BELOW it and leaves at its own, which is
-    what makes the network continuous: two order-3 reaches end at width(3), and the
-    order-4 reach they feed begins at width(3) and grows. Taper each reach from its own
-    width instead and every confluence gains a visible step -- the artefact this
-    replaces, where a river changed gauge abruptly at a junction.
-
-    Order 3 is the headwater gauge (width(2) == width(3)), so it returns an equal pair
-    and the caller takes the original constant-width path."""
-    return _river_width_pt(order - 1), _river_width_pt(order)
-
-
-def _draw_river(d, pts, order, dpi):
-    """Ink one reach, tapering upstream -> downstream along its own arc length.
-
-    Direction is the vertex order NHD ships, which digitises downstream; checked
-    against this plate's DEM at 226 reaches running downhill to 15 running uphill (the
-    rest flat within 0.5 m). A reach digitised backwards tapers the wrong way by half a
-    point over its whole length, which is under a pixel at print resolution.
-
-    PIL draws no variable-width polyline, so a tapering reach is drawn segment by
-    segment with a disc at each joint to keep the seam closed. Reaches that do not
-    taper -- every order-3 headwater, i.e. most of them -- take the original single
-    `line(..., joint="curve")` call untouched."""
-    w0_pt, w1_pt = _river_taper_pt(order)
-    ink = RIVER_COLOR + (255,)
-    if w0_pt == w1_pt:
-        d.line(pts, fill=ink, width=max(1, round(_pt_to_px(w1_pt, dpi))), joint="curve")
-        return
-    seg = [_m.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
-           for i in range(len(pts) - 1)]
-    total = sum(seg)
-    if total <= 0:
-        d.line(pts, fill=ink, width=max(1, round(_pt_to_px(w1_pt, dpi))), joint="curve")
-        return
-    w0, w1 = _pt_to_px(w0_pt, dpi), _pt_to_px(w1_pt, dpi)
-    run = 0.0
-    for i, s in enumerate(seg):
-        mid = (run + s / 2) / total                    # this segment's place along it
-        w = max(1, round(w0 + (w1 - w0) * mid))
-        d.line([pts[i], pts[i + 1]], fill=ink, width=w)
-        if i and w > 2:                                # close the elbow, not the ends
-            x, y = pts[i]
-            rr = w / 2.0
-            d.ellipse([x - rr, y - rr, x + rr, y + rr], fill=ink)
-        run += s
-
 # The compose->rasterize seam, split into three stages so a time-lapse can paint the
 # static base ONCE and re-ink only the route per frame. rasterize = base -> journey(all
 # journeys) -> overlays, byte-identical to the pre-split single function (invariant 1);
@@ -2188,17 +1743,15 @@ def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
         golden=spec.golden_strength if journey else 0.0,
         extras=_relief_extras(spec))
 
-    # ground metres one printed inch spans -- the DPI-independent zoom the contour
-    # interval tracks (proof and final share it, so they draw the same lines).
-    gmpi = (spec.crop[2] - spec.crop[0]) / spec.print_w_in
     # trim the margin back to the exact crop
     core = (slice(pad_y, pad_y + out_h), slice(pad_x, pad_x + out_w))
     rgb = rgb[core]
+    canvas = Canvas(spec.crop, out_w, out_h, dpi)
 
     # optional elevation contours: over the relief, under water/tracks, computed on the
     # SAME trimmed elevation window the relief was painted from (registration).
     if spec.contours:
-        rgb = _draw_contours(rgb, elev[core], dpi, gmpi)
+        rgb = contours.draw(rgb, elev[core], spec, canvas)
 
     # water sits on the relief, under the tracks (relief -> water -> tracks -> markers)
     if hydro is None:
@@ -2211,8 +1764,8 @@ def _paint_terrain(spec: CompositionSpec, dpi: int, region_dir: str, cfg: dict,
     # lake over the same place (a reservoir inside its own dry bed) the wet feature is
     # the one on top. Opt-in, and a plate with no playa.json paints nothing either way.
     if spec.dry_lakes:
-        himg = _draw_playa(himg, _load_playa(region_dir), spec, out_w, out_h, dpi)
-    himg = _draw_hydro(himg, hydro, spec, out_w, out_h, dpi)
+        himg = water.playa(himg, _load_playa(region_dir), spec, canvas)
+    himg = water.draw(himg, hydro, spec, canvas)
     return himg, hydro
 
 def _apply_labels(himg, spec: CompositionSpec, dpi: int, region_dir: str,

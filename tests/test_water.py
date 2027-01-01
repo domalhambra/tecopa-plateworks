@@ -13,7 +13,8 @@ import os
 import numpy as np
 import pytest
 
-from app import render
+from app import render, water
+from app.canvas import Canvas
 from app.spec import CompositionSpec, STYLE_BOUNDS, SpecError
 
 REGION_DIR = "regions/lassen_ca"
@@ -68,15 +69,15 @@ def test_zero_never_enters_the_vignette_path_at_all():
     of that check a test can keep holding.)"""
     cfg = _cfg()
     calls = []
-    real = render._draw_lake_vignette
-    render._draw_lake_vignette = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    real = water.vignette
+    water.vignette = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
     try:
         render.rasterize(_spec(), 150, REGION_DIR, cfg=cfg)
         assert calls == []
         render.rasterize(_spec(water_depth=0.4), 150, REGION_DIR, cfg=cfg)
         assert calls == [1]
     finally:
-        render._draw_lake_vignette = real
+        water.vignette = real
 
 
 def test_vignette_pales_the_shore_and_deepens_the_open_water():
@@ -85,9 +86,9 @@ def test_vignette_pales_the_shore_and_deepens_the_open_water():
     not about any one pixel."""
     cfg = _cfg()
     spec = _spec(water_depth=1.0)
-    out_w, out_h = spec.pixel_size(150)
+    canvas = Canvas.of(spec, 150)
     hydro = render._load_hydro(REGION_DIR)
-    mask, t = render._lake_depth_field(hydro, spec, out_w, out_h)
+    mask, t = water.depth_field(water.parse_rings(hydro, "lakes", canvas), canvas)
     assert mask.any(), "the fixture must actually contain water"
 
     flat = np.asarray(render.rasterize(_spec(), 150, REGION_DIR, cfg=cfg)).astype(int)
@@ -115,10 +116,10 @@ def test_depth_field_is_dpi_stable():
     from scipy.ndimage import zoom
     spec = _spec(water_depth=1.0)
     hydro = render._load_hydro(REGION_DIR)
-    fine_w, fine_h = spec.pixel_size(150)
-    coarse_w, coarse_h = spec.pixel_size(75)
-    m_f, t_f = render._lake_depth_field(hydro, spec, fine_w, fine_h)
-    m_c, t_c = render._lake_depth_field(hydro, spec, coarse_w, coarse_h)
+    fine = Canvas.of(spec, 150)
+    coarse = Canvas.of(spec, 75)
+    m_f, t_f = water.depth_field(water.parse_rings(hydro, "lakes", fine), fine)
+    m_c, t_c = water.depth_field(water.parse_rings(hydro, "lakes", coarse), coarse)
     up = zoom(t_c, (t_f.shape[0] / t_c.shape[0], t_f.shape[1] / t_c.shape[1]), order=1)
     up = up[:t_f.shape[0], :t_f.shape[1]]
     both = m_f & (zoom(m_c.astype("float32"),
@@ -136,17 +137,18 @@ def test_vignette_composites_only_the_water_pixels():
     import tracemalloc
     from PIL import Image
     spec = _spec(water_depth=1.0)
-    out_w, out_h = spec.pixel_size(150)
+    canvas = Canvas.of(spec, 150)
     hydro = render._load_hydro(REGION_DIR)
-    mask, _ = render._lake_depth_field(hydro, spec, out_w, out_h)
+    lakes = water.parse_rings(hydro, "lakes", canvas)
+    mask, _ = water.depth_field(lakes, canvas)
     water_frac = mask.mean()
     assert water_frac < 0.5, "fixture should be mostly land, or this proves nothing"
-    img = Image.new("RGBA", (out_w, out_h), (200, 190, 170, 255))
+    img = Image.new("RGBA", (canvas.width, canvas.height), (200, 190, 170, 255))
     tracemalloc.start()
-    render._draw_lake_vignette(img, hydro, spec, out_w, out_h, 1.0)
+    water.vignette(img, lakes, canvas, 1.0)
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    sheet_rgba = out_w * out_h * 4
+    sheet_rgba = canvas.width * canvas.height * 4
     # generous: the sheet buffer itself, the depth field, the mask, and headroom --
     # but nowhere near the ~14x sheet the full-plane form cost
     assert peak < sheet_rgba * 5, f"peak {peak/1e6:.0f} MB on a {sheet_rgba/1e6:.0f} MB sheet"
@@ -158,26 +160,26 @@ def test_depth_field_stays_bounded_in_memory():
     relief._blur's argument for wide kernels, applied to the distance transform."""
     spec = _spec(water_depth=1.0)
     hydro = render._load_hydro(REGION_DIR)
-    out_w, out_h = spec.pixel_size(150)
+    canvas = Canvas.of(spec, 150)
+    lakes = water.parse_rings(hydro, "lakes", canvas)
     calls = {}
-    real = render.distance_transform_edt
+    real = water.distance_transform_edt
 
     def spy(arr, *a, **kw):
         calls["shape"] = arr.shape
         return real(arr, *a, **kw)
 
-    render.distance_transform_edt = spy
+    water.distance_transform_edt = spy
     try:
-        render._lake_depth_field(hydro, spec, out_w, out_h)
+        water.depth_field(lakes, canvas)
     finally:
-        render.distance_transform_edt = real
-    gpp = (spec.crop[2] - spec.crop[0]) / out_w
-    assert calls["shape"][0] < out_h and calls["shape"][1] < out_w, \
+        water.distance_transform_edt = real
+    assert calls["shape"][0] < canvas.height and calls["shape"][1] < canvas.width, \
         "the distance transform ran at full sheet resolution"
     # and the decimated grid is a constant GROUND resolution, which is what makes the
     # field dpi-stable rather than merely cheap
     grid_m = (spec.crop[2] - spec.crop[0]) / calls["shape"][1]
-    assert grid_m == pytest.approx(render.VIGNETTE_GRID_M, rel=0.35)
+    assert grid_m == pytest.approx(water.VIGNETTE_GRID_M, rel=0.35)
 
 
 # ---- tapered rivers ---------------------------------------------------------------
@@ -197,15 +199,15 @@ def _straight_river(spec, order, frac_y=0.5, n=41):
 def _ink_profile(img, out_w, out_h):
     """Ink thickness (px) down each column -- how wide the river is drawn there."""
     a = np.asarray(img.convert("RGB")).astype(int)
-    inked = np.abs(a - np.array(render.RIVER_COLOR)).sum(axis=2) < 90
+    inked = np.abs(a - np.array(water.RIVER_COLOR)).sum(axis=2) < 90
     return inked.sum(axis=0)
 
 
 def test_river_width_is_monotone_in_order_and_clamped():
-    w = [render._river_width_pt(o) for o in range(1, 12)]
+    w = [water.river_width_pt(o) for o in range(1, 12)]
     assert w == sorted(w)
-    assert w[-1] == render.RIVER_MAX_PT
-    assert render._river_width_pt(3) == render.RIVER_BASE_PT
+    assert w[-1] == water.RIVER_MAX_PT
+    assert water.river_width_pt(3) == water.RIVER_BASE_PT
 
 
 def test_an_order_three_reach_is_still_drawn_at_one_constant_width():
@@ -213,10 +215,10 @@ def test_an_order_three_reach_is_still_drawn_at_one_constant_width():
     taper and the reach takes the original single-line path unchanged."""
     from PIL import Image
     spec = _spec()
-    out_w, out_h = spec.pixel_size(150)
-    img = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
-    render._draw_hydro(img, _straight_river(spec, 3), spec, out_w, out_h, 150)
-    prof = _ink_profile(img, out_w, out_h)
+    canvas = Canvas.of(spec, 150)
+    img = Image.new("RGBA", (canvas.width, canvas.height), (255, 255, 255, 255))
+    water.draw(img, _straight_river(spec, 3), spec, canvas)
+    prof = _ink_profile(img, canvas.width, canvas.height)
     lit = prof[prof > 0]
     assert lit.size > 100
     assert lit.max() - lit.min() <= 1        # constant to within rasterisation
@@ -228,10 +230,10 @@ def test_an_order_four_reach_widens_downstream():
     and asserting it at proof dpi would only be testing integer rounding."""
     from PIL import Image
     spec = _spec()
-    out_w, out_h = spec.pixel_size(300)
-    img = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
-    render._draw_hydro(img, _straight_river(spec, 4), spec, out_w, out_h, 300)
-    prof = _ink_profile(img, out_w, out_h)
+    canvas = Canvas.of(spec, 300)
+    img = Image.new("RGBA", (canvas.width, canvas.height), (255, 255, 255, 255))
+    water.draw(img, _straight_river(spec, 4), spec, canvas)
+    prof = _ink_profile(img, canvas.width, canvas.height)
     cols = np.flatnonzero(prof > 0)
     head = prof[cols[:len(cols) // 5]].mean()      # upstream fifth
     mouth = prof[cols[-len(cols) // 5:]].mean()    # downstream fifth
@@ -242,11 +244,11 @@ def test_the_taper_joins_continuously_at_a_confluence():
     """The reason the taper runs width(order-1) -> width(order): two order-3 reaches
     END at width(3), and the order-4 reach they feed STARTS at width(3). Get this
     backwards and every confluence gains a visible step."""
-    assert render._river_taper_pt(3) == (render._river_width_pt(3),
-                                         render._river_width_pt(3))
+    assert water.river_taper_pt(3) == (water.river_width_pt(3),
+                                       water.river_width_pt(3))
     for o in (4, 5, 6, 7):
-        up_end = render._river_taper_pt(o - 1)[1]
-        down_start = render._river_taper_pt(o)[0]
+        up_end = water.river_taper_pt(o - 1)[1]
+        down_start = water.river_taper_pt(o)[0]
         assert down_start == up_end, f"step at the order {o-1}->{o} confluence"
 
 
@@ -257,10 +259,10 @@ def test_taper_is_dpi_stable_in_physical_units():
     spec = _spec()
     widths = {}
     for dpi in (150, 300):
-        out_w, out_h = spec.pixel_size(dpi)
-        img = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
-        render._draw_hydro(img, _straight_river(spec, 7), spec, out_w, out_h, dpi)
-        widths[dpi] = _ink_profile(img, out_w, out_h).max()   # the downstream end
+        canvas = Canvas.of(spec, dpi)
+        img = Image.new("RGBA", (canvas.width, canvas.height), (255, 255, 255, 255))
+        water.draw(img, _straight_river(spec, 7), spec, canvas)
+        widths[dpi] = _ink_profile(img, canvas.width, canvas.height).max()   # the downstream end
     # a whole-pixel width quantises (2.7 pt is 5.6 px at 150 and 11.25 at 300, drawn as
     # 6 and 11), so the ratio lands near 2 rather than on it
     assert widths[300] == pytest.approx(widths[150] * 2, rel=0.15)
@@ -381,7 +383,7 @@ def test_a_playa_is_drawn_as_pale_ground_never_as_water():
     assert pan_mask.sum() > 5000
     # paler than before (salt ground lifts it), and further from the lake blue
     assert on[..., :3][pan_mask].mean() > off[..., :3][pan_mask].mean()
-    dist = lambda a: np.abs(a[..., :3][pan_mask] - np.array(render.WATER_FILL)).sum(axis=1).mean()
+    dist = lambda a: np.abs(a[..., :3][pan_mask] - np.array(water.WATER_FILL)).sum(axis=1).mean()
     assert dist(on) > dist(off)
 
 
@@ -397,11 +399,11 @@ def test_the_stipple_is_deterministic():
 
 
 def _speck_paper_positions(spec, dpi, pts_pt, sheet_in=12.0):
-    """Ask `_speck_dots` about the same PAPER positions at a given dpi."""
+    """Ask `speck_dots` about the same PAPER positions at a given dpi."""
     out = round(sheet_in * dpi)
     xs = np.asarray([p[0] for p in pts_pt], float) * dpi / 72.0
     ys = np.asarray([p[1] for p in pts_pt], float) * dpi / 72.0
-    return render._speck_dots(xs, ys, spec, out, out, dpi)
+    return water.speck_dots(xs, ys, spec.seed, Canvas(spec.crop, out, out, dpi))
 
 
 def test_the_stipple_lands_on_the_same_paper_at_any_dpi():
@@ -412,7 +414,7 @@ def test_the_stipple_lands_on_the_same_paper_at_any_dpi():
     rng = np.random.default_rng(4)
     # sample paper positions off the cell boundaries, where float rounding is not the
     # thing under test (a point exactly on a cell seam may legitimately tip either way)
-    cell = render.PLAYA_SPECK_CELL_PT
+    cell = water.PLAYA_SPECK_CELL_PT
     cells = rng.integers(0, 200, size=(4000, 2))
     pts = [(ix * cell + 0.5 * cell, iy * cell + 0.5 * cell) for ix, iy in cells]
     pts = [(x + rng.uniform(-0.3, 0.3) * cell, y + rng.uniform(-0.3, 0.3) * cell)
@@ -465,7 +467,7 @@ def test_the_stipple_grain_does_not_move_with_the_crop_scale():
         # tolerances below sit well clear of that sampling noise
         assert len(py) > 3000, "need a decent patch of pan to measure the grain on"
         ink = np.zeros_like(pan)
-        ink[py, px_] = render._speck_dots(px_, py, spec, out_w, out_h, 150)
+        ink[py, px_] = water.speck_dots(px_, py, spec.seed, Canvas.of(spec, 150))
         from scipy.ndimage import label
         lab, ndots = label(ink)          # NOT `n` -- that is the crop's north bound
         area_px = float(pan.sum())
@@ -484,15 +486,15 @@ def test_the_edge_ink_is_darker_than_both_sides_it_separates():
     it almost exactly midway between the pale pan and the ground around it. A boundary
     line reads only if it is darker than what is on both sides of it."""
     lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-    ink = lum(render.PLAYA_EDGE_INK)
+    ink = lum(water.PLAYA_EDGE_INK)
     # the pan side: the fill as it actually composites, over mid-toned ground
     ground = (140, 140, 110)
-    a = render.PLAYA_FILL_ALPHA
-    pan = tuple(g * (1 - a) + f * a for g, f in zip(ground, render.PLAYA_FILL))
+    a = water.PLAYA_FILL_ALPHA
+    pan = tuple(g * (1 - a) + f * a for g, f in zip(ground, water.PLAYA_FILL))
     assert ink < lum(pan) - 25, "edge does not read against the pan"
     assert ink < lum(ground) - 15, "edge does not read against the ground"
     # and the speck tone is NOT usable as edge ink -- this is the actual bug, pinned
-    assert not (lum(render.PLAYA_SPECK) < lum(ground) - 15), \
+    assert not (lum(water.PLAYA_SPECK) < lum(ground) - 15), \
         "PLAYA_SPECK now reads against the ground; re-check why the edge has its own ink"
 
 
@@ -502,37 +504,22 @@ def test_the_pan_edge_is_broken_not_continuous():
     edge inked: a solid outline marks nearly all of them, no outline marks none."""
     from PIL import Image, ImageDraw
     spec = _playa_spec(dry_lakes=True)
-    out_w, out_h = spec.pixel_size(150)
-    rings = []
-    for pan in render._load_playa(PLAYA_REGION)["playas"]:
-        pts = [render._crs_to_px(x, y, spec.crop, out_w, out_h)
-               for x, y, *_ in pan["coords"]]
-        if len(pts) >= 3:
-            rings.append(pts)
-    solid = Image.new("1", (out_w, out_h), 0)
-    dashed = Image.new("1", (out_w, out_h), 0)
+    canvas = Canvas.of(spec, 150)
+    rings = water.parse_rings(render._load_playa(PLAYA_REGION), "playas", canvas)
+    solid = Image.new("1", (canvas.width, canvas.height), 0)
+    dashed = Image.new("1", (canvas.width, canvas.height), 0)
     ds, dd = ImageDraw.Draw(solid), ImageDraw.Draw(dashed)
     for pts in rings:
         ds.line(list(pts) + [pts[0]], fill=1, width=1)
-        render._dash_polygon(dd, pts, 1, 1,
-                             render._pt_to_px(render.PLAYA_DASH_PT, 150),
-                             render._pt_to_px(render.PLAYA_GAP_PT, 150))
+        for seg in water.dash_segments(pts, canvas.pt(water.PLAYA_DASH_PT),
+                                       canvas.pt(water.PLAYA_GAP_PT)):
+            dd.line(seg, fill=1, width=1)
     ring_px = np.asarray(solid, dtype=bool)
     inked = np.asarray(dashed, dtype=bool) & ring_px
     duty = inked.sum() / ring_px.sum()
     # the nominal duty cycle, with slack for the raster's own rounding on short segments
-    nominal = render.PLAYA_DASH_PT / (render.PLAYA_DASH_PT + render.PLAYA_GAP_PT)
+    nominal = water.PLAYA_DASH_PT / (water.PLAYA_DASH_PT + water.PLAYA_GAP_PT)
     assert 0.3 < duty < nominal + 0.2, f"edge duty {duty:.2f} is not a broken line"
-
-
-class _InkedRuns:
-    """Stands in for an ImageDraw: keeps the length of every run the edge inks."""
-    def __init__(self):
-        self.px = []
-
-    def line(self, xy, fill=None, width=0):
-        (x0, y0), (x1, y1) = xy
-        self.px.append(float(np.hypot(x1 - x0, y1 - y0)))
 
 
 @pytest.mark.parametrize("dpi", [96, 200])     # the studio's proof and its refine
@@ -548,26 +535,26 @@ def test_the_broken_edge_returns_at_the_proof_and_refine_sizes(dpi):
     dash. The duty assert is what makes 'returns' mean 'walked the whole ring': a fix
     that only left the loop early would ink less than the duty cycle."""
     import signal
-    side = render._pt_to_px(72.0, dpi)
+    canvas = Canvas((0.0, 0.0, 1.0, 1.0), dpi, dpi, dpi)
+    side = canvas.pt(72.0)
     ring = [(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)]
-    dash, gap = render.PLAYA_DASH_PT, render.PLAYA_GAP_PT
+    dash, gap = water.PLAYA_DASH_PT, water.PLAYA_GAP_PT
 
     def _stalled(*_):
-        raise AssertionError(f"_dash_polygon did not return at {dpi} dpi")
+        raise AssertionError(f"dash_segments did not return at {dpi} dpi")
     was = signal.signal(signal.SIGALRM, _stalled)      # the suite has no timeout of its
     signal.setitimer(signal.ITIMER_REAL, 2.0)          # own: fail here, never hang it
     try:
-        inked = _InkedRuns()
-        render._dash_polygon(inked, ring, 1, 1,
-                             render._pt_to_px(dash, dpi), render._pt_to_px(gap, dpi))
+        segs = water.dash_segments(ring, canvas.pt(dash), canvas.pt(gap))
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, was)
-    inked_pt = sum(inked.px) * 72.0 / dpi
+    px = [float(np.hypot(x1 - x0, y1 - y0)) for (x0, y0), (x1, y1) in segs]
+    inked_pt = sum(px) * 72.0 / dpi
     nominal_pt = 4 * 72.0 * dash / (dash + gap)
     assert abs(inked_pt - nominal_pt) <= dash, \
         f"inked {inked_pt:.1f} pt of edge, the duty cycle gives {nominal_pt:.1f} pt"
-    assert max(inked.px) <= render._pt_to_px(dash, dpi) + 1e-6, "a dash ran long"
+    assert max(px) <= canvas.pt(dash) + 1e-6, "a dash ran long"
 
 
 def test_a_plate_without_playa_draws_nothing_and_does_not_crash():

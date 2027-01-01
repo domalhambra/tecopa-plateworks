@@ -70,33 +70,45 @@ def test_keyline_frames_the_sheet():
 # ---- v1.2 furniture: contours + compass ----
 
 def test_contour_interval_picks_conventional_steps():
+    from app import contours
     # ground_m_per_in ~ 0 isolates the local-relief cap: the range alone picks the step.
-    assert render._contour_interval(90, 0.0) == 5        # 18 lines
-    assert render._contour_interval(985, 0.0) == 50      # ~20 lines
-    assert render._contour_interval(3000, 0.0) == 200
-    assert render._contour_interval(60000, 0.0) == 2000  # beyond the table
+    assert contours.interval(90, 0.0) == 5        # 18 lines
+    assert contours.interval(985, 0.0) == 50      # ~20 lines
+    assert contours.interval(3000, 0.0) == 200
+    assert contours.interval(60000, 0.0) == 2000  # beyond the table
 
 
 def test_contour_interval_tracks_map_scale():
+    from app import contours
     # Dom: the interval must follow the zoom -- fine when zoomed into one valley, coarse
     # across a whole corridor -- so lines stay legible up close and don't mat when far.
     # Same terrain range (500 m), three zooms: the interval grows as the sheet zooms out.
-    zoomed_in = render._contour_interval(500, 200)     # ~0.2 km/in -> a single valley
-    mid = render._contour_interval(500, 800)           # ~0.8 km/in
-    zoomed_out = render._contour_interval(500, 4000)   # ~4 km/in -> a whole corridor
+    zoomed_in = contours.interval(500, 200)     # ~0.2 km/in -> a single valley
+    mid = contours.interval(500, 800)           # ~0.8 km/in
+    zoomed_out = contours.interval(500, 4000)   # ~4 km/in -> a whole corridor
     assert zoomed_in < mid < zoomed_out, (zoomed_in, mid, zoomed_out)
     assert (zoomed_in, mid, zoomed_out) == (20, 50, 200)
 
 
+def _contour_spec_and_canvas(w, h, dpi=96, ground_m_per_in=200.0):
+    from app.canvas import Canvas
+    w_in, h_in = w / dpi, h / dpi
+    span = ground_m_per_in * w_in
+    crop = (0.0, 0.0, span, span * h_in / w_in)
+    return _spec(crop=crop, print_w_in=w_in, print_h_in=h_in), Canvas(crop, w, h, dpi)
+
+
 def test_contours_draw_on_slope_not_on_flat():
+    from app import contours
     # a uniform slope gets evenly spaced ink lines; dead-flat ground gets none --
     # even when the flat sits EXACTLY on a contour level (the flood case).
     h = w = 200
     slope = np.tile(np.linspace(1000, 1500, w, dtype="float32"), (h, 1))
     flat = np.full((h, w), 1200.0, dtype="float32")     # exactly on a 50 m level
     base = np.full((h, w, 3), 180, np.uint8)
-    out_slope = render._draw_contours(base.copy(), slope, dpi=96, ground_m_per_in=200.0)
-    out_flat = render._draw_contours(base.copy(), flat, dpi=96, ground_m_per_in=200.0)
+    spec, canvas = _contour_spec_and_canvas(w, h)
+    out_slope = contours.draw(base.copy(), slope, spec, canvas)
+    out_flat = contours.draw(base.copy(), flat, spec, canvas)
     assert (out_slope != base).any(), "no contour ink on a slope"
     changed_cols = np.unique(np.where((out_slope != base).any(axis=2))[1])
     assert len(changed_cols) < w * 0.5, "contours shade the slope instead of lining it"
@@ -107,20 +119,20 @@ def test_contours_blend_the_same_at_any_band_size_and_leave_the_sheet_alone(monk
     # The contour blend runs in bands of rows in its own float buffer (the memory
     # trim). One band is the whole-array blend; short bands must give the same bytes,
     # and the sheet handed in is read, never written.
-    from app import relief
+    from app import contours, relief
     h, w = 300, 120
     yy, xx = np.mgrid[0:h, 0:w].astype("float32")
     elev = 1000.0 + 3.0 * xx + 40.0 * np.sin(yy / 20.0)
     rng = np.random.default_rng(5)
     sheet = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
     kept = sheet.copy()
+    spec, canvas = _contour_spec_and_canvas(w, h)
     monkeypatch.setattr(relief, "BAND_ROWS", 10 ** 9)
-    whole = render._draw_contours(sheet, elev, dpi=96, ground_m_per_in=200.0)
+    whole = contours.draw(sheet, elev, spec, canvas)
     assert (whole != sheet).any(), "no contour ink to blend"
     for rows in (1, 7, 256):
         monkeypatch.setattr(relief, "BAND_ROWS", rows)
-        assert np.array_equal(whole, render._draw_contours(sheet, elev, dpi=96,
-                                                           ground_m_per_in=200.0))
+        assert np.array_equal(whole, contours.draw(sheet, elev, spec, canvas))
     assert np.array_equal(sheet, kept)
 
 

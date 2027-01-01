@@ -657,19 +657,27 @@ def test_one_whole_array_step_gives_the_banded_sheet(monkeypatch):
     assert np.array_equal(banded, shaded_relief(elev, **kw))
 
 def test_contours_over_a_flat_colour_blend_as_the_whole_array_form():
-    # render._draw_contours bands its blend by the sheet's rows. A direct caller's
+    # contours.draw bands its blend by the sheet's rows. A direct caller's
     # sheet of one flat colour has one row, and the lines have the elevation's: the
     # blend must broadcast the colour, as the whole-array expression did, at a height
     # above a band and at one below it.
-    from app import render
+    from app import contours
+    from app.canvas import Canvas
+    from app.spec import CompositionSpec
     for h in DIRECT_H.values():
         yy, xx = np.mgrid[0:h, 0:120].astype("float32")
         elev = 1000.0 + 3.0 * xx + 40.0 * np.sin(yy / 20.0)
         colour = np.array([[[180, 172, 150]]], np.uint8)
         kept = colour.copy()
-        want = render._draw_contours(np.ascontiguousarray(np.broadcast_to(colour, (h, 120, 3))),
-                                     elev, dpi=96, ground_m_per_in=200.0)
-        got = render._draw_contours(colour, elev, dpi=96, ground_m_per_in=200.0)
+        w_in, h_in = 120 / 96, h / 96
+        crop = (0.0, 0.0, 200.0 * w_in, 200.0 * h_in)
+        spec = CompositionSpec(region_id="r", crs="EPSG:32610", crop=crop,
+                               print_w_in=w_in, print_h_in=h_in, native_resolution_m=10.0,
+                               tracks=[], hotspots=[])
+        canvas = Canvas(crop, 120, h, 96)
+        want = contours.draw(np.ascontiguousarray(np.broadcast_to(colour, (h, 120, 3))),
+                             elev, spec, canvas)
+        got = contours.draw(colour, elev, spec, canvas)
         assert (want != colour).any(), "no contour ink to blend"
         assert got.shape == want.shape and got.dtype == want.dtype
         assert np.array_equal(got, want) and np.array_equal(colour, kept)

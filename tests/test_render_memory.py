@@ -57,7 +57,7 @@ import tracemalloc
 import numpy as np
 import pytest
 
-from app import relief, render
+from app import contours, relief, render
 from app.spec import CompositionSpec
 from tests.conftest import synthetic_region
 
@@ -101,8 +101,8 @@ SPANS = (
     (relief, "hillshade", "hillshade"),         # the archival light, and the journey sun
     (relief, "_shadow_terms", "shadow"),
     (relief, "_depth_atmosphere", "depth"),
-    (render, "_draw_contours", "contours"),
-    (render, "_contour_distance", "distance"),
+    (contours, "draw", "contours"),
+    (contours, "distance", "distance"),
 )
 POINTS = (
     # the pre-smooth is the first reader of the window in _shadow_terms: a copy made
@@ -110,7 +110,7 @@ POINTS = (
     (relief, "gaussian_filter", "pre-smooth", "shadow"),
     # the contour blend asks for its bands once: the planes that built the coverage
     # must be gone by then
-    (render, "_bands", "blend", "contours"),
+    (contours, "_bands", "blend", "contours"),
 )
 PROBE = "memory-probe"              # the registered pass that marks each relief stage
 # A segment that starts at one of these is outside the relief and the contours: the
