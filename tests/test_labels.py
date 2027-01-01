@@ -4,9 +4,10 @@ priority + collision keep the sheet legible, and placement is DPI-stable (proof=
 import json
 import os
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 
-from app import render
+from app import markers, render
+from app.canvas import Canvas
 from app.spec import CompositionSpec
 from conftest import synthetic_region
 
@@ -289,8 +290,7 @@ def test_a_place_name_moves_off_a_marker_and_its_plate():
     beside = _render_with(spec, [_summit("Other Peak", cx + 1500, cy + 700)])
     assert not np.array_equal(beside, bare), "the name should still print, elsewhere"
     out_w, out_h = spec.pixel_size(96)
-    d = ImageDraw.Draw(Image.new("RGBA", (out_w, out_h)))
-    rects = render._marker_rects(spec, d, out_w, out_h, 96)
+    rects = markers.rects(spec, Canvas.of(spec, 96))
     assert len(rects) == 2, "the pin and its plate"
     for x0, y0, x1, y1 in rects:
         x0, y0, x1, y1 = (int(v) for v in (x0, y0, x1, y1))
@@ -305,5 +305,4 @@ def test_a_sheet_with_no_markers_places_its_names_as_before():
     # the keep-out only grows by what a marker adds
     spec = _spec(labels=True, label_place="smart")
     out_w, out_h = spec.pixel_size(96)
-    d = ImageDraw.Draw(Image.new("RGBA", (out_w, out_h)))
-    assert render._marker_rects(spec, d, out_w, out_h, 96) == []
+    assert markers.rects(spec, Canvas.of(spec, 96)) == []

@@ -4,9 +4,10 @@ the one validator. Each field's annotation is its type rule, and RANGES is its b
 from __future__ import annotations
 
 import numbers
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, get_args, get_origin, get_type_hints
+from typing import Any, Literal, TypeGuard, get_args, get_origin, get_type_hints
 
 import numpy as np
 
@@ -72,6 +73,18 @@ def year_span(track_days: list[Any] | None) -> str:
     years = sorted({d[:4] for d in track_days or []
                     if isinstance(d, str) and len(d) >= 4 and d[:4].isascii() and d[:4].isdigit()})
     return "–".join(dict.fromkeys((years[0], years[-1]))) if years else ""
+
+
+def finite_number(v: object, limit: float = sys.float_info.max) -> TypeGuard[float]:
+    """A finite int or float within [-limit, limit]. Not a bool, and not an int too big
+    to be a float."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= limit
+
+
+def number_pair(value: object, first: str, second: str) -> tuple[float, float] | None:
+    """The two finite numbers a dict holds under these keys, or None."""
+    a, b = (value.get(first), value.get(second)) if isinstance(value, dict) else (None, None)
+    return (a, b) if finite_number(a) and finite_number(b) else None
 
 
 def _require(ok: object, why: str, error: type[SpecError] = SpecError) -> None:

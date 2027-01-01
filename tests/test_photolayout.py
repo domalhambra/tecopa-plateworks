@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from app import photolayout, render
+from app import photolayout, photopaint
 from app.render import Occupancy
 
 DPI = 100.0
@@ -32,7 +32,7 @@ def overlaps(a, b, pad=0.0):
 
 def leader(spot, off):
     ax, ay = spot[0] * DPI, spot[1] * DPI
-    end = render._leader_end(ax, ay, box_px(spot, off))
+    end = photopaint.leader_end((ax, ay), box_px(spot, off))
     return None if end is None else ((ax, ay), end)
 
 
@@ -78,7 +78,7 @@ def test_boxes_never_overlap_routes_or_furniture():
         assert not o.route[y0:y1, x0:x1].any()
         assert not any(overlaps(b, r) for r in o.rects)
         for other in placed:
-            assert not overlaps(b, other, pad=render.BAND_PAD_IN * DPI - 1e-6)
+            assert not overlaps(b, other, pad=photopaint.BAND_PAD_IN * DPI - 1e-6)
         placed.append(b)
 
 
@@ -111,7 +111,7 @@ def test_a_fixed_box_is_kept():
     fixed_box = box_px(spots[0], mine)
     for i in (1, 2):
         b = box_px(spots[i], out["boxes"][i])
-        assert not overlaps(b, fixed_box, pad=render.BAND_PAD_IN * DPI - 1e-6)
+        assert not overlaps(b, fixed_box, pad=photopaint.BAND_PAD_IN * DPI - 1e-6)
     # the fixed box does not make the layout fall to the band by itself
     assert out["unplaced"] == []
 
@@ -160,8 +160,8 @@ def test_frame_mat_is_reserved():
     bare = photolayout.layout(spots, BOX, o)
     assert bare["layout"] == "open"                    # bare squares fit, a pad apart
     a, b = (box_px(spots[i], bare["boxes"][i]) for i in (0, 1))
-    assert b[1] - a[3] >= render.BAND_PAD_IN * DPI - 1e-6
-    frame = render._photo_frame_fracs("polaroid")
+    assert b[1] - a[3] >= photopaint.BAND_PAD_IN * DPI - 1e-6
+    frame = photopaint.frame_fractions("polaroid")
     assert frame[2] > frame[0]                         # the polaroid has the deepest bottom mat
     out = photolayout.layout(spots, BOX, o, frame=frame)
     if out["layout"] == "open":
@@ -170,12 +170,12 @@ def test_frame_mat_is_reserved():
         def framed(i):
             x0, y0, x1, y1 = box_px(spots[i], out["boxes"][i])
             return x0 - fs * BOX * DPI, y0 - ft * BOX * DPI, x1 + fs * BOX * DPI, y1 + fb * BOX * DPI
-        assert not overlaps(framed(0), framed(1), pad=render.BAND_PAD_IN * DPI - 1e-6)
+        assert not overlaps(framed(0), framed(1), pad=photopaint.BAND_PAD_IN * DPI - 1e-6)
     else:
         assert out == {"layout": "band", "boxes": {}, "unplaced": []}
 
 
-def _separate(out, spots, pad=render.BAND_PAD_IN * DPI - 1e-6):
+def _separate(out, spots, pad=photopaint.BAND_PAD_IN * DPI - 1e-6):
     rects = [box_px(spots[i], out["boxes"][i]) for i in sorted(out["boxes"])]
     assert len({out["boxes"][i] for i in out["boxes"]}) == len(rects)
     for a in range(len(rects)):
@@ -228,6 +228,6 @@ def test_a_fixed_box_over_another_spot_keeps_open_ground():
     fixed_box = box_px(spots[0], mine)
     for i in (1, 2):
         b = box_px(spots[i], out["boxes"][i])
-        assert not overlaps(b, fixed_box, pad=render.BAND_PAD_IN * DPI - 1e-6)
+        assert not overlaps(b, fixed_box, pad=photopaint.BAND_PAD_IN * DPI - 1e-6)
     # photo 2's spot is under no box: its leader still keeps off the fixed box
     assert not photolayout._segment_hits_rect(leader(spots[2], out["boxes"][2]), fixed_box)

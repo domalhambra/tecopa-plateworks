@@ -137,7 +137,7 @@ worn-width pass.
 1. **Embed photos in the manifest. — DONE.** A pinned photo now travels inside the
    file as a render-resolution JPEG `data:` URI (`provenance.build_final_spec`), carried
    at every manifest-emitting path (final, async final, reprint, continue, time-lapse,
-   the wallpaper bundle) so no deliverable silently loses it. `render._draw_photos`
+   the wallpaper bundle) so no deliverable silently loses it. `photopaint.draw`
    reads bytes-or-path through `provenance.load_photo`; the old path sanitizer is gone,
    replaced by `drop_unembedded_photos` (a manifest can no longer carry a server path,
    so there is nothing to traverse) plus a decompression-bomb guard on decode. Because

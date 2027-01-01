@@ -9,7 +9,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from app import render
+from app import photopaint, render
+from app.canvas import Point, Rect
 
 OPEN_MAX = 8
 BAND_MAX = 12
@@ -19,13 +20,11 @@ RING_STEPS_IN = (0.6, 1.0, 1.5)
 _DIRECTIONS = ((0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1))
 _EPS = 1e-6
 
-type Pt = tuple[float, float]
-type Rect = tuple[float, float, float, float]
-type Seg = tuple[Pt, Pt]
+type Seg = tuple[Point, Point]
 type Frame = tuple[float, float, float]
 
 
-def _centre_offset(direction: tuple[int, int], step: float, box_in: float, frame: Frame) -> Pt:
+def _centre_offset(direction: tuple[int, int], step: float, box_in: float, frame: Frame) -> Point:
     sx, sy = direction
     norm = math.hypot(sx, sy)
     fs, ft, fb = frame
@@ -34,7 +33,7 @@ def _centre_offset(direction: tuple[int, int], step: float, box_in: float, frame
     return (round(sx / norm * step + sx * hx, 9), round(sy / norm * step + sy * hy, 9))
 
 
-def _box_rect(spot: Pt, off: Pt, box_in: float, dpi: float, frame: Frame) -> Rect:
+def _box_rect(spot: Point, off: Point, box_in: float, dpi: float, frame: Frame) -> Rect:
     fs, ft, fb = frame
     cx, cy = (spot[0] + off[0]) * dpi, (spot[1] + off[1]) * dpi
     h = box_in * dpi / 2.0
@@ -42,10 +41,10 @@ def _box_rect(spot: Pt, off: Pt, box_in: float, dpi: float, frame: Frame) -> Rec
     return (cx - h - s, cy - h - t, cx + h + s, cy + h + b)
 
 
-def _leader(spot: Pt, rect: Rect, dpi: float) -> Seg | None:
+def _leader(spot: Point, rect: Rect, dpi: float) -> Seg | None:
     ax, ay = spot[0] * dpi, spot[1] * dpi
-    end = render._leader_end(ax, ay, rect)  # type: ignore[no-untyped-call]  # render.py is legacy
-    return None if end is None else ((ax, ay), (float(end[0]), float(end[1])))
+    end = photopaint.leader_end((ax, ay), rect)
+    return None if end is None else ((ax, ay), end)
 
 
 def _rects_overlap(a: Rect, b: Rect, pad: float = 0.0) -> bool:
@@ -53,7 +52,7 @@ def _rects_overlap(a: Rect, b: Rect, pad: float = 0.0) -> bool:
             and a[1] < b[3] + pad - _EPS and b[1] < a[3] + pad - _EPS)
 
 
-def _cross(a: Pt, b: Pt, c: Pt) -> float:
+def _cross(a: Point, b: Point, c: Point) -> float:
     v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     return 0.0 if abs(v) < _EPS else v
 
@@ -90,12 +89,12 @@ def _segment_hits_rect(seg: Seg, rect: Rect) -> bool:
     return t0 <= t1 + _EPS
 
 
-def _holds(rect: Rect, spot: Pt, dpi: float) -> bool:
+def _holds(rect: Rect, spot: Point, dpi: float) -> bool:
     x, y = spot[0] * dpi, spot[1] * dpi
     return rect[0] - _EPS <= x <= rect[2] + _EPS and rect[1] - _EPS <= y <= rect[3] + _EPS
 
 
-def _covers(rect: Rect, other_spot: Pt, own_spot: Pt, dpi: float) -> bool:
+def _covers(rect: Rect, other_spot: Point, own_spot: Point, dpi: float) -> bool:
     same = abs(other_spot[0] - own_spot[0]) <= 1e-9 and abs(other_spot[1] - own_spot[1]) <= 1e-9
     return not same and _holds(rect, other_spot, dpi)
 
@@ -115,17 +114,17 @@ def _ground_ok(rect: Rect, occ: render.Occupancy) -> bool:
 
 @dataclass(slots=True)
 class _Board:
-    spots: list[Pt]
+    spots: list[Point]
     box_in: float
     frame: Frame
     occ: render.Occupancy
     dpi: float
     pad: float
-    boxes: dict[int, Pt] = field(default_factory=dict)
+    boxes: dict[int, Point] = field(default_factory=dict)
     rects: dict[int, Rect] = field(default_factory=dict)
     leaders: list[Seg] = field(default_factory=list)
 
-    def add_fixed(self, i: int, off: Pt) -> None:
+    def add_fixed(self, i: int, off: Point) -> None:
         rect = _box_rect(self.spots[i], off, self.box_in, self.dpi, self.frame)
         self.boxes[i], self.rects[i] = off, rect
         seg = _leader(self.spots[i], rect, self.dpi)
@@ -144,7 +143,7 @@ class _Board:
         )
 
     def place_best(self, i: int) -> bool:
-        best: tuple[tuple[float, int], Pt, Rect, Seg] | None = None
+        best: tuple[tuple[float, int], Point, Rect, Seg] | None = None
         for step in RING_STEPS_IN:
             for rank, direction in enumerate(_DIRECTIONS):
                 off = _centre_offset(direction, step, self.box_in, self.frame)
@@ -163,8 +162,8 @@ class _Board:
         return True
 
 
-def layout(spots_in: Sequence[Pt], box_in: float, occ: render.Occupancy,
-           fixed: Mapping[int, Pt] | None = None,
+def layout(spots_in: Sequence[Point], box_in: float, occ: render.Occupancy,
+           fixed: Mapping[int, Point] | None = None,
            frame: Frame = (0.0, 0.0, 0.0)) -> dict[str, Any]:
     """Place a framed photo box for each spot, or send every photo to the band."""
     band: dict[str, Any] = {"layout": "band", "boxes": {}, "unplaced": []}
@@ -176,7 +175,7 @@ def layout(spots_in: Sequence[Pt], box_in: float, occ: render.Occupancy,
         spots=[(float(x), float(y)) for x, y in spots_in],
         box_in=float(box_in),
         frame=(float(frame[0]), float(frame[1]), float(frame[2])),
-        occ=occ, dpi=dpi, pad=render.BAND_PAD_IN * dpi,
+        occ=occ, dpi=dpi, pad=photopaint.BAND_PAD_IN * dpi,
     )
     fixed_map = {int(i): (float(o[0]), float(o[1]))
                  for i, o in (fixed or {}).items() if 0 <= int(i) < n}

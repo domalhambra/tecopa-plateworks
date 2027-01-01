@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 from PIL import Image, ImageDraw
 
-from app import fonts, furniture, panels, render
+from app import fonts, furniture, markers, panels, photopaint, render
 from app.canvas import Box, Canvas
 from app.spec import CompositionSpec
 
@@ -51,40 +51,27 @@ def test_the_keepout_of_a_single_sheet_has_no_band():
     assert not [r for r in _keepout(single, 40) if r[1] == 0 and r[3] == h]
 
 
-def test_a_marker_label_stays_inside_its_panel():
-    spec = _set(2, 2.0, "tall")
-    dpi = 40
-    w, h = spec.pixel_size(dpi)
-    lo, hi = panels.span_px_at(spec, 600, dpi, w)            # an anchor in panel 1
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img, "RGBA")
-    render._draw_label(d, "A long marker label", hi - 20, h // 2, fonts.font(14),
-                       w, h, x_lo=lo, x_hi=hi)
-    xs = np.nonzero(np.asarray(img)[..., 3])[1]
-    assert xs.min() >= lo and xs.max() < hi
+def _tag_at(text, x, dpi, spec):
+    """Where a tag asked for at x lands, as (left, right)."""
+    canvas = Canvas.of(spec, dpi)
+    tag = furniture.Tag.of(text, fonts.font(14))
+    left, _ = tag.fit((x, canvas.height // 2), canvas, panels.span_px_at(spec, x, dpi, canvas.width))
+    return left, left + tag.width
 
 
-def test_a_marker_label_in_a_later_panel_does_not_start_before_it():
+def test_a_tag_stays_inside_its_panel():
     spec = _set(2, 2.0, "tall")
-    dpi = 40
-    w, h = spec.pixel_size(dpi)
-    lo, hi = panels.span_px_at(spec, 745, dpi, w)            # behind the gap: panel 2 is nearer
+    _, hi = panels.span_px_at(spec, 600, 40, spec.pixel_size(40)[0])      # an anchor in panel 1
+    left, right = _tag_at("A long marker label", hi - 20, 40, spec)
+    assert left >= 0 and right < hi
+
+
+def test_a_tag_in_a_later_panel_does_not_start_before_it():
+    spec = _set(2, 2.0, "tall")
+    lo, hi = panels.span_px_at(spec, 745, 40, spec.pixel_size(40)[0])     # behind the gap
     assert lo > 0
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    render._draw_label(ImageDraw.Draw(img, "RGBA"), "Camp", lo - 30, h // 2,
-                       fonts.font(14), w, h, x_lo=lo, x_hi=hi)
-    xs = np.nonzero(np.asarray(img)[..., 3])[1]
-    assert xs.min() >= lo and xs.max() < hi
-
-
-def test_a_marker_label_on_a_single_sheet_is_placed_as_before():
-    w, h = 400, 200
-    a = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    b = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    render._draw_label(ImageDraw.Draw(a, "RGBA"), "Camp", 380, 100, fonts.font(14), w, h)
-    render._draw_label(ImageDraw.Draw(b, "RGBA"), "Camp", 380, 100, fonts.font(14), w, h,
-                       x_lo=0, x_hi=w)
-    assert np.array_equal(np.asarray(a), np.asarray(b))
+    left, right = _tag_at("Camp", lo - 30, 40, spec)
+    assert left == lo and right < hi
 
 
 def _marker_at(spec, x_px, dpi, **hs):
@@ -104,7 +91,7 @@ def test_the_label_of_a_marker_next_to_a_seam_ends_inside_its_panel():
     def drawn(s):
         blank = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         marked = replace(s, hotspots=[_marker_at(s, hi - 40, dpi, label="A long marker label")])
-        out = np.asarray(render._draw_markers(blank, marked, lum, w, h, dpi))
+        out = np.asarray(markers.draw(blank, marked, Canvas.of(marked, dpi), lum))
         return np.nonzero(out[..., 3] >= 200)[1]     # the disc and the plate; not the soft shadow
 
     single = _set(2, 2.0, "tall", panels=1, panel_gap_in=0.0)
@@ -118,12 +105,12 @@ def _markers(spec, x_px, dpi, **hs):
     w, h = spec.pixel_size(dpi)
     blank = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     marked = replace(spec, hotspots=[_marker_at(spec, x_px, dpi, **hs)])
-    return np.asarray(render._draw_markers(blank, marked, np.ones((h, w), np.float32), w, h, dpi))
+    return np.asarray(markers.draw(blank, marked, Canvas.of(marked, dpi), np.ones((h, w), np.float32)))
 
 
 def _disc_fill(out):
     """How many pixels of a marker's disc can be seen."""
-    return int(np.all(out == render.MARKER_FILL + (255,), axis=2).sum())
+    return int(np.all(out == markers.FILL + (255,), axis=2).sum())
 
 
 def test_a_label_that_will_not_fit_right_of_its_marker_goes_left_of_it():
@@ -193,9 +180,9 @@ def test_a_photo_box_behind_a_gap_starts_inside_the_nearer_panel(tmp_path):
     assert panels.gap_rects_px(spec, dpi)[0][0] < x and lo > 0
     blank = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     pinned = replace(spec, hotspots=[_marker_at(spec, x, dpi, photo=str(p))])
-    out = np.asarray(render._draw_photos(blank, pinned, w, h, dpi))
+    out = np.asarray(photopaint.draw(blank, pinned, Canvas.of(pinned, dpi), Box(0, 0, w, h)))
     # the mat and the photo: the stem is in the edge colour, and it starts at the anchor
-    frame = np.all(out == render.PHOTO_FRAME + (255,), axis=2) | np.all(out == (255, 0, 255, 255), axis=2)
+    frame = np.all(out == furniture.PLATE + (255,), axis=2) | np.all(out == (255, 0, 255, 255), axis=2)
     xs = np.nonzero(frame)[1]
     assert xs.size and xs.min() >= lo and xs.max() < hi
     assert xs.min() - lo <= round(2.0 * dpi * 0.05)   # hard on the left edge: only the frame's line is before the mat
@@ -212,7 +199,7 @@ def test_a_photo_box_stays_inside_the_panel_of_its_anchor(tmp_path):
     def solid(s):
         blank = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         pinned = replace(s, hotspots=[_marker_at(s, hi - 20, dpi, photo=str(p))])
-        out = np.asarray(render._draw_photos(blank, pinned, w, h, dpi))
+        out = np.asarray(photopaint.draw(blank, pinned, Canvas.of(pinned, dpi), Box(0, 0, w, h)))
         return np.nonzero(out[..., 3] == 255)[1]     # frame, photo and stem; not the soft shadow
 
     single = _set(2, 2.0, "tall", panels=1, panel_gap_in=0.0, photo_box_in=2.0)

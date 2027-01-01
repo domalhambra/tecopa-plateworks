@@ -10,7 +10,7 @@ from scipy.ndimage import gaussian_filter
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from app.spec import CompositionSpec, OffDemError
 from app.relief import shaded_relief, TEXTURE_RADIUS_M, VALLEY_RADIUS_M
-from app import contours, fonts, furniture, provenance, route, serialize, water
+from app import contours, fonts, furniture, markers, photopaint, route, serialize, water
 from app.canvas import Box, Canvas
 from app import panels as panel_geo
 
@@ -236,470 +236,6 @@ def _crs_to_px(x, y, crop, out_w, out_h):
     px = (x - crop[0]) / (crop[2]-crop[0]) * out_w
     py = (crop[3] - y) / (crop[3]-crop[1]) * out_h
     return px, py
-
-# ---- rich markers (v1.1): labels, vector icons, pinned photos ----
-MARKER_FILL = (190, 158, 92)        # muted rabbitbrush gold disc
-ICON_INK = (38, 33, 26)             # dark vector glyph drawn inside the disc
-LABEL_INK = (38, 33, 26)
-LABEL_PLATE = (243, 237, 223)       # cream plate behind label text for legibility
-PHOTO_FRAME = (243, 237, 223)       # cream mat around a pinned photo
-PHOTO_EDGE = (54, 40, 30)           # thin dark keyline + connector stem
-# -------------------------------------------------------------------
-
-def _draw_glyph(d, name, cx, cy, r, color):
-    """Draw a small cartographic icon centred at (cx,cy), scaled to radius r. Vector
-    primitives only (no font/emoji dependency) so the same spec renders identically
-    on any machine (invariant 3)."""
-    a = color + (255,)
-    paper = PHOTO_FRAME + (255,)
-    if name == "peak":                         # mountain triangle
-        d.polygon([(cx, cy-r), (cx+r, cy+r*0.7), (cx-r, cy+r*0.7)], fill=a)
-    elif name == "camp":                       # tent
-        d.polygon([(cx, cy-r), (cx+r, cy+r*0.7), (cx-r, cy+r*0.7)], fill=a)
-        d.line([(cx, cy-r), (cx, cy+r*0.7)], fill=paper, width=max(1, round(r*0.18)))
-    elif name == "water":                      # droplet
-        d.ellipse([cx-r*0.8, cy-r*0.2, cx+r*0.8, cy+r*0.9], fill=a)
-        d.polygon([(cx, cy-r), (cx+r*0.62, cy+r*0.2), (cx-r*0.62, cy+r*0.2)], fill=a)
-    elif name == "flag":                       # pennant on a pole
-        d.line([(cx-r*0.5, cy-r), (cx-r*0.5, cy+r)], fill=a, width=max(1, round(r*0.22)))
-        d.polygon([(cx-r*0.5, cy-r), (cx+r*0.8, cy-r*0.55), (cx-r*0.5, cy-r*0.1)], fill=a)
-    elif name == "camera":                     # body + lens
-        d.rounded_rectangle([cx-r*0.85, cy-r*0.5, cx+r*0.85, cy+r*0.6],
-                            radius=max(1, round(r*0.2)), fill=a)
-        d.ellipse([cx-r*0.35, cy-r*0.2, cx+r*0.35, cy+r*0.5], fill=paper)
-    elif name == "star":                       # 5-point star
-        import math
-        pts = []
-        for k in range(10):
-            rad = r if k % 2 == 0 else r * 0.42
-            th = -math.pi/2 + k * math.pi/5
-            pts.append((cx + rad*math.cos(th), cy + rad*math.sin(th)))
-        d.polygon(pts, fill=a)
-    # "dot"/unknown -> bare disc (already drawn by the caller)
-
-def _draw_markers(img, spec, elev_lum, out_w, out_h, dpi):
-    dia = max(5, round(spec.marker_diameter_in * dpi))
-    r = dia / 2.0
-    drop = max(1, round(dia * 0.07))
-    placed = _marker_spots(spec, out_w, out_h)
-
-    # soft drop shadow on its own layer -> markers sit on the paper, not over it
-    shadow = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow)
-    for cx, cy, _, _ in placed:
-        sd.ellipse([cx-r, cy-r+drop, cx+r, cy+r+drop], fill=(22, 19, 16, 105))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(max(1.0, dia * 0.11)))
-    img = Image.alpha_composite(img.convert("RGBA"), shadow)
-
-    d = ImageDraw.Draw(img, "RGBA")
-    label_font = fonts.font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
-    # the gallery band: a photo's spot is a numbered mark, its caption hangs in the band.
-    # Keyed by the hotspot's index, never by the object: one dict can sit twice in a list.
-    numbers = ({i: k + 1 for k, i in enumerate(_photo_indices(spec))}
-               if _band_active(spec) else {})
-    for cx, cy, i, hs in placed:
-        # contrast ring: light on dark terrain, dark on light
-        yy = int(np.clip(cy, 0, out_h-1)); xx = int(np.clip(cx, 0, out_w-1))
-        on_dark = elev_lum[yy, xx] < 0.5
-        ring = (243, 237, 223, 235) if on_dark else (43, 42, 40, 230)
-        # ring width = the client's marker-outline slider (fraction of diameter; 0 = none)
-        ring_w = round(dia * spec.marker_ring)
-        d.ellipse([cx-r, cy-r, cx+r, cy+r], fill=MARKER_FILL + (255,),
-                   outline=ring if ring_w > 0 else None,
-                   width=max(1, ring_w))
-        number = numbers.get(i)
-        if number is not None:
-            _draw_number(d, str(number), cx, cy, dia * 0.62, ICON_INK + (255,))
-            continue
-        icon = (hs.get("icon") or "").strip()
-        if icon:
-            _draw_glyph(d, icon, cx, cy, r * 0.62, ICON_INK)
-        label = (hs.get("label") or "").strip()
-        if label:
-            # a marker label never crosses a seam: it stays in its anchor's panel. On
-            # a set a seam can be anywhere on the map, so a label with no room on the
-            # right goes left of its marker; a single sheet keeps the one placement
-            x, kw = _marker_label_slot(spec, cx, r, dia, dpi, out_w)
-            _draw_label(d, label, x, cy, label_font, out_w, out_h, **kw)
-    return img
-
-def _marker_label_slot(spec, cx, r, dia, dpi, out_w):
-    """Where a marker's label plate starts, and the limits _label_plate reads. One
-    source for the painter and the keep-out of the place names."""
-    lo, hi = panel_geo.span_px_at(spec, cx, dpi, out_w)
-    return cx + r + dia*0.25, {
-        "x_lo": lo, "x_hi": hi,
-        "right_end": cx - r - dia*0.25 if panel_geo.is_set(spec) else None}
-
-def _label_plate(d, text, x, cy, font, out_w, out_h, x_lo=0, x_hi=None, right_end=None):
-    """The plate of a label as (x, y, tw, th, pad, l, t), measured and kept inside."""
-    l, t, rt, b = d.textbbox((0, 0), text, font=font)
-    tw, th = rt - l, b - t
-    pad = max(2, round(th * 0.3))
-    x_max = (out_w if x_hi is None else x_hi) - tw - 2*pad - 1
-    if right_end is not None and x > x_max and right_end - tw - 2*pad >= x_lo:
-        x = right_end - tw - 2*pad
-    x = min(x, x_max)                                                # keep the plate inside
-    if x_lo:
-        x = max(x, x_lo)
-    y = float(np.clip(cy - th/2 - pad, 0, out_h - th - 2*pad - 1))
-    return x, y, tw, th, pad, l, t
-
-def _draw_label(d, text, x, cy, font, out_w, out_h, x_lo=0, x_hi=None, right_end=None):
-    """A label on a soft cream plate, left-anchored at x and vertically centred on cy.
-    x_lo and x_hi are the panel of a set: the plate stays inside it. right_end is the
-    second place: when the plate does not fit at x, it ends there, if it fits there.
-    Pulled left from x it would cover the marker it names."""
-    x, y, tw, th, pad, l, t = _label_plate(d, text, x, cy, font, out_w, out_h,
-                                           x_lo=x_lo, x_hi=x_hi, right_end=right_end)
-    d.rounded_rectangle([x, y, x + tw + 2*pad, y + th + 2*pad],
-                        radius=pad, fill=LABEL_PLATE + (220,))
-    d.text((x + pad - l, y + pad - t), text, fill=LABEL_INK + (255,), font=font)
-
-def _photo_frame_params(style, box, dpi):
-    """(mat_side, mat_top, mat_bottom, edge_w) per photo frame style. All derived
-    from the photo box (physical), so proof == final for every style."""
-    m = max(2, round(box * 0.05))
-    if style == "keyline":
-        k = max(1, round(box * 0.012))
-        return k, k, k, max(1, round(_pt_to_px(0.8, dpi)))
-    if style == "borderless":
-        return 0, 0, 0, 0
-    if style == "polaroid":
-        return m, m, max(4, round(box * 0.16)), max(1, m // 3)
-    return m, m, m, max(1, m // 2)                     # "mat" (the classic default)
-
-# ---- order photos (sub-project 3): a box where the layout puts it, or the band -------
-BAND_PAD_IN = 0.25              # clear air: keyline to box, box to box, caption to edge
-PHOTO_ROUTE_CLEARANCE_IN = 0.15 # open ground keeps a box this far off the drawn route
-PHOTO_CAPTION_LINE_EM = 1.6     # a band caption's line, as a multiple of label_pt
-
-def _photo_frame_fracs(style):
-    """(side, top, bottom) of the frame as fractions of the box: the inch-level twin of
-    _photo_frame_params, so the band's height is known from the spec alone."""
-    if style == "keyline":
-        return 0.012, 0.012, 0.012
-    if style == "borderless":
-        return 0.0, 0.0, 0.0
-    if style == "polaroid":
-        return 0.05, 0.05, 0.16
-    return 0.05, 0.05, 0.05
-
-def _photo_indices(spec):
-    """Indices of the hotspots that carry a photo, in hotspot order: the photo numbers
-    of a band (index k here is photo number k + 1)."""
-    return [i for i, hs in enumerate(spec.hotspots or [])
-            if isinstance(hs, dict) and hs.get("photo")]
-
-def _band_active(spec):
-    """The gallery band is drawn: the layout says band and there is a photo to hang.
-    A band layout with no photo changes nothing."""
-    return getattr(spec, "photo_layout", "open") == "band" and bool(_photo_indices(spec))
-
-def _finite_real(v):
-    """A finite real number, never a bool; a huge int that overflows a float is not."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    try:
-        f = float(v)
-    except OverflowError:
-        return None
-    return f if _m.isfinite(f) else None
-
-def _photo_box_offset(hs):
-    """(dx_in, dy_in) of a hotspot's box centre from its spot, y down the sheet, or None
-    when the hotspot has no box or a malformed one. A live session is not bounded at
-    the manifest door, so a box that is not a dict of finite numbers is absent here:
-    today's placement stands, and the render never raises on it."""
-    box = hs.get("box")
-    if not isinstance(box, dict):
-        return None
-    dx, dy = _finite_real(box.get("dx_in")), _finite_real(box.get("dy_in"))
-    return None if dx is None or dy is None else (dx, dy)
-
-def _photo_crop_focus(hs):
-    """(cx, cy) of the centre-crop window, each clamped to 0..1, or None when absent or
-    malformed (the centre)."""
-    crop = hs.get("crop")
-    if not isinstance(crop, dict):
-        return None
-    cx, cy = _finite_real(crop.get("cx")), _finite_real(crop.get("cy"))
-    if cx is None or cy is None:
-        return None
-    return min(max(cx, 0.0), 1.0), min(max(cy, 0.0), 1.0)
-
-def _crop_square(photo, box, focus):
-    """The photo centre-cropped to a box x box square (spec section 5): the largest
-    square of the source, its centre moved toward `focus` (0..1 on each axis) as far
-    as the photo allows, resampled once. Deterministic for fixed pixels."""
-    w, h = photo.size
-    side = min(w, h)
-    fx, fy = focus if focus is not None else (0.5, 0.5)
-    x0 = min(max(round(fx * w - side / 2), 0), w - side)
-    y0 = min(max(round(fy * h - side / 2), 0), h - side)
-    return photo.crop((x0, y0, x0 + side, y0 + side)).resize((box, box), Image.LANCZOS)
-
-def _leader_end(ax, ay, rect):
-    """Where the straight leader from the spot (ax, ay) toward the centre of `rect`
-    (x0, y0, x1, y1, inclusive) meets the rect's edge; None when the spot is inside.
-    The layout's leaders run on the same line: spot to box centre."""
-    x0, y0, x1, y1 = rect
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    if x0 <= ax <= x1 and y0 <= ay <= y1:
-        return None
-    t = 0.0
-    for a, c, lo, hi in ((ax, cx, x0, x1), (ay, cy, y0, y1)):
-        if a < lo:
-            t = max(t, (lo - a) / (c - a))
-        elif a > hi:
-            t = max(t, (hi - a) / (c - a))
-    return ax + t * (cx - ax), ay + t * (cy - ay)
-
-def _band_segments_in(spec, w_in):
-    """[(x0, x1)] in inches from the trim's left edge where band boxes may sit: one per
-    panel of a set (so no box crosses a seam band), else one across the sheet; each
-    inside its keyline by the band pad."""
-    inset = furniture.KEYLINE_INSET_IN + BAND_PAD_IN
-    spans = panel_geo.panel_spans_in(spec) if panel_geo.is_set(spec) else [(0.0, w_in)]
-    return [(x0 + inset, x1 - inset) for x0, x1 in spans]
-
-def band_height_in(spec):
-    """The gallery band's height in inches: the framed box, a pad on each side, and the
-    caption line. A pure function of the spec (no dpi, no photo count), so Prepare can
-    grow the frame by it before the layout is known (B2)."""
-    _, ft, fb = _photo_frame_fracs(spec.photo_frame_style)
-    return (spec.photo_box_in * (1 + ft + fb) + 2 * BAND_PAD_IN
-            + spec.label_pt * PHOTO_CAPTION_LINE_EM / 72.0)
-
-def _band_layout_in(spec, w_in, h_in):
-    """The band in inches from the trim's top-left: {"box_in", "strip", "slots"}.
-    strip is (x0, y0, x1, y1) inside the keyline at the band's end; slots is one
-    (cx, cy, slot_w) per photo in hotspot order, left to right, the photo square's
-    centre and the width its caption may use. A crowded band shrinks its boxes until
-    one row fits; a set spreads its boxes across the panels, never over a seam."""
-    n = len(_photo_indices(spec))
-    fs, ft, _ = _photo_frame_fracs(spec.photo_frame_style)
-    pad = BAND_PAD_IN
-    segs = _band_segments_in(spec, w_in)
-    widths = [max(0.0, x1 - x0) for x0, x1 in segs]
-
-    def capacity(s):
-        return [int((wd + pad) // (s * (1 + 2 * fs) + pad)) for wd in widths]
-
-    box = float(spec.photo_box_in)
-    if n and sum(capacity(box)) < n:
-        lo, hi = 0.0, box
-        for _ in range(48):                         # deterministic bisection
-            mid = (lo + hi) / 2
-            lo, hi = (mid, hi) if sum(capacity(mid)) >= n else (lo, mid)
-        box = lo
-    cap = capacity(box) if box > 0 else [0] * len(segs)
-    counts = [0] * len(segs)
-    for _ in range(n):                              # even share, by width, left first
-        open_ = [k for k in range(len(segs)) if counts[k] < cap[k]]
-        if not open_:
-            break
-        k = min(open_, key=lambda k: ((counts[k] + 1) / widths[k], k))
-        counts[k] += 1
-    height = band_height_in(spec)
-    inset = furniture.KEYLINE_INSET_IN
-    y0 = inset if spec.photo_band_side != "bottom" else h_in - inset - height
-    cy = y0 + pad + box * ft + box / 2
-    slots = []
-    for (x0, _x1), wd, c in zip(segs, widths, counts):
-        for j in range(c):
-            slot = wd / c
-            slots.append((x0 + (j + 0.5) * slot, cy, slot))
-    return {"box_in": box, "strip": (inset, y0, w_in - inset, y0 + height), "slots": slots}
-
-def _sheet_in(spec, trim, out_w, out_h, dpi):
-    """The trim box in inches for a spec handed to a keep-out: the spec's own print size
-    when it is the sheet spec, or the trim measured in pixels when it is the bleed-grown
-    paint spec (its print size includes the bleed). Sub-pixel only, and only there."""
-    if trim is None or tuple(trim) == (0, 0, out_w, out_h) or spec.bleed_in > 0:
-        return float(spec.print_w_in), float(spec.print_h_in)
-    tx0, ty0, tx1, ty1 = trim
-    return (tx1 - tx0) / dpi, (ty1 - ty0) / dpi
-
-def _band_strip_px(spec, out_w, out_h, dpi, trim=None):
-    """(x0, y0, x1, y1) of the band's strip on the canvas, right and bottom exclusive."""
-    tx0, ty0 = (trim or (0, 0, out_w, out_h))[:2]
-    w_in, h_in = _sheet_in(spec, trim, out_w, out_h, dpi)
-    x0, y0, x1, y1 = _band_layout_in(spec, w_in, h_in)["strip"]
-    return (tx0 + round(x0 * dpi), ty0 + round(y0 * dpi),
-            tx0 + round(x1 * dpi), ty0 + round(y1 * dpi))
-
-def _draw_number(d, text, cx, cy, size, fill):
-    """A photo number centred on (cx, cy): the band box's badge and the spot's mark."""
-    font = fonts.font(max(6, round(size)))
-    l, t, r, b = d.textbbox((0, 0), text, font=font)
-    d.text((cx - (r - l) / 2 - l, cy - (b - t) / 2 - t), text, fill=fill, font=font)
-
-def _paste_framed(img, photo, fx, fy, ms, mt, mb, edge_w, shadow_r):
-    """One framed photo at frame corner (fx, fy): drop shadow, mat, photo, keyline."""
-    out_w, out_h = img.size
-    fw, fh = photo.size[0] + 2 * ms, photo.size[1] + mt + mb
-    shadow = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).rectangle([fx, fy, fx + fw, fy + fh], fill=(20, 16, 12, 110))
-    img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(shadow_r)))
-    d = ImageDraw.Draw(img, "RGBA")
-    if ms or mt or mb:
-        d.rectangle([fx, fy, fx + fw, fy + fh], fill=PHOTO_FRAME + (255,))
-    img.paste(photo, (fx + ms, fy + mt))
-    if edge_w:
-        d.rectangle([fx, fy, fx + fw, fy + fh], outline=PHOTO_EDGE + (255,), width=edge_w)
-    return d
-
-def _draw_photos(img, spec, out_w, out_h, dpi, trim=None, sheet=None):
-    """Pin user photos to their markers in the client's chosen frame style (classic
-    mat / thin keyline / borderless / polaroid), each with a drop shadow and a short
-    stem back to the anchor point. Tolerant of a missing/unreadable file (skip it)
-    so one bad photo can't fail the render.
-
-    Order photos (B1): a hotspot with a `box` draws its box centred at the spot plus
-    the offset (inches, y down), clamped inside the trim and the panel that holds it,
-    with one straight leader from the spot to the box edge; a `crop` moves the
-    centre-crop window. A hotspot with neither is placed and fitted exactly as before
-    (invariant 7). Under `photo_layout == "band"` the photos hang in the gallery band
-    instead (_draw_photo_band). `trim` is the trim box, `sheet` the sheet spec when
-    `spec` is the bleed-grown paint spec; both default to the canvas and `spec`."""
-    if not any(isinstance(hs, dict) and hs.get("photo") for hs in spec.hotspots):
-        return img
-    if _band_active(spec):
-        return _draw_photo_band(img, spec, out_w, out_h, dpi, trim=trim,
-                                sheet=sheet if sheet is not None else spec)
-    box = max(24, round(spec.photo_box_in * dpi))
-    ms, mt, mb, edge_w = _photo_frame_params(spec.photo_frame_style, box, dpi)
-    stem = max(1, round(box * 0.02))
-    shadow_r = max(1.0, box * 0.04)
-    d = ImageDraw.Draw(img, "RGBA")
-    for hs in spec.hotspots:
-        src = hs.get("photo") if isinstance(hs, dict) else None
-        if not src:
-            continue
-        try:
-            photo = provenance.load_photo(src)     # embedded data URI or a session path
-        except Exception:
-            continue
-        offset, focus = _photo_box_offset(hs), _photo_crop_focus(hs)
-        if offset is None and focus is None:
-            photo.thumbnail((box, box))            # an old hotspot: fitted, as before
-        else:
-            photo = _crop_square(photo, box, focus)
-        pw, ph = photo.size
-        fx, fy, fw, fh, ax, ay = _photo_frame_at(hs, spec, out_w, out_h, dpi, box,
-                                                 (ms, mt, mb), (pw, ph), trim)
-        if offset is None:
-            # stem from anchor to the frame's near corner
-            d.line([(ax, ay), (fx + max(ms, 1), fy + fh - max(mb, 1))],
-                   fill=PHOTO_EDGE + (255,), width=stem)
-        else:
-            end = _leader_end(ax, ay, (fx, fy, fx + fw, fy + fh))
-            if end is not None:
-                d.line([(ax, ay), end], fill=PHOTO_EDGE + (255,), width=stem)
-        d = _paste_framed(img, photo, fx, fy, ms, mt, mb, edge_w, shadow_r)
-    return img
-
-def _photo_frame_at(hs, spec, out_w, out_h, dpi, box, mats, size, trim=None):
-    """(fx, fy, fw, fh, ax, ay): the frame's top-left corner and outer size, and the
-    spot's pixel, of a photo `size` (w, h) px with mats (side, top, bottom) px. The ONE
-    placement _draw_photos paints and the label keep-out reads (_photo_frame_rects), so
-    the two cannot drift."""
-    ms, mt, mb = mats
-    pw, ph = size
-    fw, fh = pw + 2 * ms, ph + mt + mb             # frame outer size
-    tx0, ty0, tx1, ty1 = trim or (0, 0, out_w, out_h)
-    ax, ay = _crs_to_px(hs["x"], hs["y"], spec.crop, out_w, out_h)
-    offset = _photo_box_offset(hs)
-    if offset is None:
-        # place the framed photo up-and-right of the anchor, clamped to the frame.
-        # A photo box never crosses a seam: it stays in the panel that holds its anchor
-        lo, hi = panel_geo.span_px_at(spec, ax, dpi, out_w)
-        fx = int(np.clip(ax + box * 0.35, lo, hi - fw - 1))
-        fy = int(np.clip(ay - fh - box * 0.35, 0, out_h - fh - 1))
-    else:
-        # the box where the layout (or Dom's drag) put it: centred on spot + offset,
-        # inside the trim and inside the panel that holds that centre
-        tcx, tcy = ax + offset[0] * dpi, ay + offset[1] * dpi
-        lo, hi = panel_geo.span_px_at(spec, min(max(tcx, -1.0), out_w + 1.0), dpi, out_w)
-        lo, hi = max(lo, tx0), min(hi, tx1)
-        fx = int(round(np.clip(tcx - pw / 2 - ms, lo, max(lo, hi - fw - 1))))
-        fy = int(round(np.clip(tcy - ph / 2 - mt, ty0, max(ty0, ty1 - fh - 1))))
-    return fx, fy, fw, fh, ax, ay
-
-def _photo_frame_rects(spec, out_w, out_h, dpi, trim=None):
-    """[(x0, y0, x1, y1)] (right and bottom exclusive) of each open-ground photo frame
-    whose size is known from the spec alone: a photo cut to its box square (a hotspot
-    with a box or a crop, as every order photo is). Empty under the band, whose strip is
-    its own keep-out. A fitted photo of an old session is left out: its size is its
-    pixels', and its labels stay as they always were. For label placement only, never
-    for occupancy(): the layout must not avoid its own previous boxes."""
-    if _band_active(spec):
-        return []
-    box = max(24, round(spec.photo_box_in * dpi))
-    ms, mt, mb, _ = _photo_frame_params(spec.photo_frame_style, box, dpi)
-    rects = []
-    for hs in spec.hotspots or []:
-        if not (isinstance(hs, dict) and hs.get("photo")):
-            continue
-        if _photo_box_offset(hs) is None and _photo_crop_focus(hs) is None:
-            continue
-        fx, fy, fw, fh, _, _ = _photo_frame_at(hs, spec, out_w, out_h, dpi, box,
-                                               (ms, mt, mb), (box, box), trim)
-        rects.append((fx, fy, fx + fw + 1, fy + fh + 1))
-    return rects
-
-def _draw_photo_band(img, spec, out_w, out_h, dpi, trim=None, sheet=None):
-    """The gallery band (B2): the photos in one row across the map inside the trim, at
-    the top or the bottom (spec.photo_band_side), left to right in hotspot order, each
-    centre-cropped to its box with its number on the frame corner and its caption under
-    it. The spots get numbered marks (_draw_markers) instead of leaders. Every size is
-    from the spec in inches (_band_layout_in), so proof and final hang the same band."""
-    sheet = sheet if sheet is not None else spec
-    tx0, ty0 = (trim or (0, 0, out_w, out_h))[:2]
-    lay = _band_layout_in(sheet, float(sheet.print_w_in), float(sheet.print_h_in))
-    box = max(4, round(lay["box_in"] * dpi))
-    ms, mt, mb, edge_w = _photo_frame_params(spec.photo_frame_style, box, dpi)
-    shadow_r = max(1.0, box * 0.04)
-    _, ft, fb = _photo_frame_fracs(spec.photo_frame_style)
-    full_frame_in = spec.photo_box_in * (1 + ft + fb)
-    cap_font = fonts.font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
-    dia = max(5, round(spec.marker_diameter_in * dpi))
-    for k, (i, (cx_in, cy_in, slot_in)) in enumerate(zip(_photo_indices(spec), lay["slots"])):
-        hs = spec.hotspots[i]
-        try:
-            photo = provenance.load_photo(hs["photo"])
-        except Exception:
-            continue
-        photo = _crop_square(photo, box, _photo_crop_focus(hs))
-        px = tx0 + round(cx_in * dpi - box / 2)
-        py = ty0 + round(cy_in * dpi - box / 2)
-        fx, fy = px - ms, py - mt
-        d = _paste_framed(img, photo, fx, fy, ms, mt, mb, edge_w, shadow_r)
-        # the number on the frame's top-left corner: the key to the spot's mark
-        r = dia / 2
-        d.ellipse([fx - r, fy - r, fx + r, fy + r], fill=PHOTO_EDGE + (255,),
-                  outline=PHOTO_FRAME + (255,), width=max(1, round(dia * 0.08)))
-        _draw_number(d, str(k + 1), fx, fy, dia * 0.62, PHOTO_FRAME + (255,))
-        label = (hs.get("label") or "").strip()
-        if label:
-            # the caption under the full-size frame, shortened to its slot so
-            # neighbours never collide
-            text = label
-            l, t, rt, b = d.textbbox((0, 0), text, font=cap_font)
-            pad = max(2, round((b - t) * 0.3))
-            avail = (slot_in - BAND_PAD_IN) * dpi - 2 * pad
-            while len(text) > 1 and d.textlength(text, font=cap_font) > avail:
-                text = text[:-2].rstrip() + "\u2026"
-            l, t, rt, b = d.textbbox((0, 0), text, font=cap_font)
-            # every frame's top is the strip's top + the pad, so the captions line up
-            cap_top = (lay["strip"][1] + BAND_PAD_IN + full_frame_in) * dpi
-            ccy = ty0 + cap_top + max(1, round(0.04 * dpi)) + pad + (b - t) / 2
-            lo, hi = panel_geo.span_px_at(spec, px, dpi, out_w)
-            _draw_label(d, text, tx0 + cx_in * dpi - (rt - l) / 2 - pad, ccy, cap_font,
-                        out_w, out_h, x_lo=lo, x_hi=hi)
-    return img
-
 
 def _load_region_json(region_dir, name):
     """A region asset, or None when the plate doesn't carry it. Closed explicitly:
@@ -1041,36 +577,13 @@ def _place_point_label(ax, ay, tw, th, halo, dpi, in_frame, overlaps, route_mask
             return x0, y0, hl, leader_box
     return None
 
-def _marker_spots(spec, out_w, out_h):
-    """Each marker on the sheet as (cx, cy, i, hotspot)."""
-    return [(cx, cy, i, hs) for i, hs in enumerate(spec.hotspots)
-            for (cx, cy) in [_crs_to_px(hs["x"], hs["y"], spec.crop, out_w, out_h)]
-            if 0 <= cx <= out_w and 0 <= cy <= out_h]
-
-def _marker_rects(spec, d, out_w, out_h, dpi):
-    """The rects a marker occupies: its disc and its label plate, as _draw_markers
-    paints them. A band's numbered photo mark has no plate: its caption hangs in the band."""
-    dia = max(5, round(spec.marker_diameter_in * dpi))
-    r = dia / 2.0
-    font = fonts.font(max(8, round(_pt_to_px(spec.label_pt, dpi))))
-    numbered = set(_photo_indices(spec)) if _band_active(spec) else set()
-    rects = []
-    for cx, cy, i, hs in _marker_spots(spec, out_w, out_h):
-        rects.append((cx - r, cy - r, cx + r, cy + r))
-        label = (hs.get("label") or "").strip()
-        if label and i not in numbered:
-            x, kw = _marker_label_slot(spec, cx, r, dia, dpi, out_w)
-            x, y, tw, th, pad, _, _ = _label_plate(d, label, x, cy, font, out_w, out_h, **kw)
-            rects.append((x, y, x + tw + 2*pad, y + th + 2*pad))
-    return rects
-
 def _names_a_marker_prints(cands, spec, out_w, out_h, dpi):
     """The candidates less the ones a marker already names: the same name within
     MARKER_NAME_SAME_IN of its marker is the same place, and printing it twice leaves a
     stub beside the pin. Farther off it is a namesake, and stays."""
     near = round(MARKER_NAME_SAME_IN * dpi)
-    spots = [(cx, cy, (hs.get("label") or "").strip().casefold())
-             for cx, cy, _, hs in _marker_spots(spec, out_w, out_h)]
+    spots = [(*m.spot, m.label.casefold())
+             for m in markers.on(spec, Canvas(spec.crop, out_w, out_h, dpi))]
     def repeated(cand):
         _, _, name, (ax, ay), *_ = cand
         return any(label == name.casefold() and (ax - cx)**2 + (ay - cy)**2 <= near**2
@@ -1095,8 +608,8 @@ def _label_keepout(spec, d, out_w, out_h, dpi, trim=None):
         keepout += panel_geo.seam_bands_px(spec, dpi, round(GEO_EDGE_IN * dpi))
         frames = [Box(*r) for r in panel_geo.panel_rects_px(spec, dpi)]
         keepout += [m.box for m in furniture.panel_marks(spec, canvas, frames)]
-    if _band_active(spec):
-        keepout.append(_band_strip_px(spec, out_w, out_h, dpi, trim_box))
+    if photopaint.banded(spec):
+        keepout.append(photopaint.band_strip(spec, canvas, trim_box))
     return keepout
 
 
@@ -1128,11 +641,12 @@ def _draw_labels(img, labels, hydro, spec, out_w, out_h, dpi, trim=None):
     # the open-ground photo frames: a name under a box is a name nobody reads. Here and
     # not in _label_keepout, which occupancy() reads: the layout must not avoid its own
     # previous boxes.
-    frames = _photo_frame_rects(spec, out_w, out_h, dpi, trim=trim)
+    canvas = Canvas(spec.crop, out_w, out_h, dpi)
+    frames = photopaint.open_frames(spec, canvas, Box(*trim) if trim else canvas.box)
     keepout += frames
     # a marker draws over the names, so a name under its plate is half a name. Here and
     # not in _label_keepout, for the same reason as the frames: occupancy() reads that.
-    keepout += _marker_rects(spec, d, out_w, out_h, dpi)
+    keepout += markers.rects(spec, canvas)
     placed, occupied = [], list(keepout)
 
     def overlaps(box):
@@ -1387,9 +901,8 @@ def _paint_overlays(img, spec, lum, out_w, out_h, dpi, watermark=False,
     trim_box = Box(*trim) if trim is not None else canvas.box
     ftrim = Box(*panel_geo.furniture_trim_px(spec, dpi, trim_box))
     frames = [Box(*r) for r in panel_geo.frame_rects_px(spec, dpi, trim_box)]
-    img = _draw_markers(img, paint, lum, out_w, out_h, dpi)
-    img = _draw_photos(img, paint, out_w, out_h, dpi,   # personal photos: the top layer
-                       trim=trim_box, sheet=spec)
+    img = markers.draw(img, spec, canvas, lum)
+    img = photopaint.draw(img, spec, canvas, trim_box)      # personal photos: the top layer
     corner = furniture.stack(spec, canvas, ftrim)
     if spec.profile:
         img = furniture.draw_profile(
@@ -1441,7 +954,7 @@ def sheet_geometry(spec, dpi):
 class Occupancy:
     """What a photo box in open ground must stay off, on the canvas at `dpi`.
     size_px is the canvas (width, height); route is a bool (height, width) mask, True
-    where the drawn route is, grown by PHOTO_ROUTE_CLEARANCE_IN; rects are the label
+    where the drawn route is, grown by photopaint.ROUTE_CLEARANCE_IN; rects are the label
     keep-out boxes (x0, y0, x1, y1, right and bottom exclusive) -- the furniture stack
     with the title block, the elevation strip, a set's seam bands and panel marks, the
     wallpaper clear bands, and the gallery band when one is active. trim_px is the trim
@@ -1466,7 +979,7 @@ def occupancy(spec, region_dir, dpi, cfg=None) -> Occupancy:
     canvas = Canvas(paint.crop, out_w, out_h, dpi)
     width = route.ribbon_px(paint, canvas, worn=len(route.journeys(paint)) >= 2)
     drawn = route.coverage(canvas, paint.tracks, [list(range(len(paint.tracks)))],
-                           width + 2 * round(PHOTO_ROUTE_CLEARANCE_IN * dpi)) > GEO_ROUTE_PRESENT
+                           width + 2 * round(photopaint.ROUTE_CLEARANCE_IN * dpi)) > GEO_ROUTE_PRESENT
     d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     rects = [tuple(int(v) for v in r)
              for r in _label_keepout(spec, d, out_w, out_h, dpi, trim=trim)]

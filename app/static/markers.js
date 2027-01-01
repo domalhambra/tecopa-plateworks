@@ -69,7 +69,7 @@ async function attachPhoto(i, file, row) {
   } catch (e) { onEdit('Photo rejected: ' + e.message); }
 }
 
-// Mirror render._draw_markers: a marker outside the current crop window is dropped
+// Mirror app/markers.py: a marker outside the current crop window is dropped
 // from the poster. Because the overview<->CRS map is linear, "outside the crop's CRS
 // window" is exactly "outside the crop's overview-px rectangle" — so we test in
 // overview px and flag the row (muted "outside frame") so it never silently vanishes.

@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from app.spec import CompositionSpec
 
 type Point = tuple[float, float]
+type Rect = tuple[float, float, float, float]
 
 
 class Box(NamedTuple):

@@ -13,7 +13,7 @@ import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 from numpy.typing import NDArray
@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw
 
 from app import fonts
 from app import panels as panel_geo
-from app.canvas import Box, Canvas
+from app.canvas import Box, Canvas, Point
 from app.fonts import Font, Tracked
 from app.route import TERMINUS_INK, TERMINUS_RING, TRACK_CASING, TRACK_INK
 from app.spec import CompositionSpec, year_span
@@ -373,6 +373,49 @@ def draw_profile(img: Image.Image, canvas: Canvas, box: Box,
            font=fnt, fill=(*PROFILE_INK, 200))
     img.alpha_composite(over)
     return img
+
+
+@dataclass(frozen=True, slots=True)
+class Tag:
+    """Words on a soft cream plate, measured: a marker's label or a photo's caption."""
+    text: str
+    font: Font
+    ink: tuple[float, float]        # where the glyphs start, from the text's own origin
+    width: float
+    height: float
+    pad: int
+
+    @classmethod
+    def of(cls, text: str, font: Font) -> Self:
+        left, top, right, bottom = font.getbbox(text)
+        pad = max(2, round((bottom - top) * 0.3))
+        return cls(text, font, (left, top), right - left + 2 * pad, bottom - top + 2 * pad, pad)
+
+    def fit(self, at: Point, canvas: Canvas, span: tuple[int, int]) -> Point:
+        """`at`, the top-left corner, moved to keep the plate on the sheet and in `span`."""
+        x = min(at[0], span[1] - self.width - 1)
+        return (max(x, span[0]) if span[0] else x,
+                min(max(at[1], 0), canvas.height - self.height - 1))
+
+    def draw(self, d: ImageDraw.ImageDraw, at: Point) -> None:
+        x, y = at
+        d.rounded_rectangle([x, y, x + self.width, y + self.height], radius=self.pad,
+                            fill=(*PLATE, 220))
+        d.text((x + self.pad - self.ink[0], y + self.pad - self.ink[1]), self.text,
+               fill=(*INK, 255), font=self.font)
+
+
+def tag_font(spec: CompositionSpec, canvas: Canvas) -> Font:
+    return fonts.font(max(8, round(canvas.pt(spec.label_pt))))
+
+
+def draw_number(d: ImageDraw.ImageDraw, number: int, at: Point, mark: int,
+                ink: tuple[int, int, int]) -> None:
+    """A photo's number, centred in a mark of that diameter."""
+    font = fonts.font(max(6, round(mark * 0.62)))
+    left, top, right, bottom = font.getbbox(str(number))
+    d.text((at[0] - (right - left) / 2 - left, at[1] - (bottom - top) / 2 - top), str(number),
+           fill=(*ink, 255), font=font)
 
 
 @dataclass(frozen=True, slots=True)

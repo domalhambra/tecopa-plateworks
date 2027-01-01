@@ -39,7 +39,7 @@ from app.order import Order, OrderError
 from app.panels import PANEL_LONG_IN, PANEL_SHORT_IN
 from app.regionbuild import slugify
 from app.serialize import spec_from_json, spec_to_json
-from app.spec import PHOTO_BAND_SIDES, PHOTO_LAYOUTS, CompositionSpec
+from app.spec import PHOTO_BAND_SIDES, PHOTO_LAYOUTS, CompositionSpec, finite_number
 
 # the look of a new poster in the studio (the defaults in app/static/store.js): the
 # relief blend and haze, the water depth, smart labels and the weave, then the four
@@ -112,11 +112,10 @@ def photo_box_in(print_in, panels: int = 1) -> float:
 
 def band_height_for(box_in: float) -> float:
     """The photo band's height in inches for a box of `box_in`, in the order look's frame
-    style and caption size (render.band_height_in): what Prepare grows a frame by (B2)."""
-    from app import render       # here: Prepare loads the renderer only when it has photos
-    return render.band_height_in(SimpleNamespace(
-        photo_frame_style=_SPEC_DEFAULTS["photo_frame_style"], photo_box_in=box_in,
-        label_pt=_SPEC_DEFAULTS["label_pt"]))
+    style and caption size (photopaint.band_height_in): what Prepare grows a frame by (B2)."""
+    from app import photopaint       # here: Prepare loads the painters only when it has photos
+    return photopaint.band_height_in(_SPEC_DEFAULTS["photo_frame_style"], box_in,
+                                 _SPEC_DEFAULTS["label_pt"])
 
 
 def crop_for_layout(crop, from_layout, from_side, to_layout, to_side, spec) -> tuple:
@@ -162,11 +161,6 @@ def sheet_in_to_ground(spec, x_in, y_in) -> tuple:
     return float(x), float(y)
 
 
-def _finite(v) -> bool:
-    return (not isinstance(v, bool) and isinstance(v, (int, float))
-            and math.isfinite(v))
-
-
 def effective_photos(state: dict) -> list:
     """state.json's photos with the studio's edits (manual.photos, keyed by file name)
     over them, field by field: spot (its source becomes "manual"), box, crop, caption and
@@ -183,8 +177,8 @@ def effective_photos(state: dict) -> list:
         edit = edits.get(p.get("file")) if isinstance(edits, dict) else None
         if isinstance(edit, dict):
             spot = edit.get("spot")
-            if (isinstance(spot, dict) and _finite(spot.get("x"))
-                    and _finite(spot.get("y"))):
+            if (isinstance(spot, dict) and finite_number(spot.get("x"))
+                    and finite_number(spot.get("y"))):
                 p["spot"] = {"x": float(spot["x"]), "y": float(spot["y"])}
                 p["source"] = "manual"
             if isinstance(edit.get("caption"), str):
@@ -247,7 +241,7 @@ def _photo_fields(order: Order, state: dict) -> dict | None:
     if not state.get("photos"):
         return None
     box = state.get("photo_box_in")
-    if not _finite(box) or box <= 0:
+    if not finite_number(box) or box <= 0:
         box = photo_box_in(state["print_in"], int(state.get("panels", 1)))
     return {"hotspots": photo_hotspots(order, state), "photo_layout": photo_layout(state),
             "photo_band_side": photo_band_side(state), "photo_box_in": float(box)}

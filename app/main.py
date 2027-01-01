@@ -195,7 +195,7 @@ def _refuse_set(spec, what: str):
 
 def _embed_photos(spec, dpi):
     """Canonicalize a spec's hotspot photos to embedded JPEG bytes at the render box for
-    `dpi` (photo_box_in * dpi, matching render._draw_photos), returning a copy. Feeding
+    `dpi` (photo_box_in * dpi, matching app/photopaint.py), returning a copy. Feeding
     the SAME embedded spec to the render and the manifest makes the deliverable and its
     reprint pixel-identical, and frees the reprint from the uploads dir -- the photo now
     lives inside the file ("the file is the whole record")."""

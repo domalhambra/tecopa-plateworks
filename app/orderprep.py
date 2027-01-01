@@ -640,15 +640,14 @@ def _placed(p) -> bool:
 
 def _visible(spot, spec) -> bool:
     """The spot is on the map the poster shows: inside the crop and, under the band, not
-    under the band's strip (render._band_layout_in, the strip the renderer paints)."""
+    under the band's strip (photopaint.band_strip_in, the strip the renderer paints)."""
     crop = spec.crop
     if not _in_crop(spot, crop):
         return False
     if spec.photo_layout != "band":
         return True
-    from app import render
-    pw, ph = float(spec.print_w_in), float(spec.print_h_in)
-    _, y0, _, y1 = render._band_layout_in(spec, pw, ph)["strip"]
+    from app import photopaint
+    _, y0, _, y1 = photopaint.band_strip_in(spec, (spec.print_w_in, spec.print_h_in))
     if spec.photo_band_side == "bottom":
         return spot["y"] >= orderspec.sheet_in_to_ground(spec, 0.0, y0)[1]
     return spot["y"] <= orderspec.sheet_in_to_ground(spec, 0.0, y1)[1]
@@ -664,6 +663,7 @@ def _lay_out(order, state, photos, open_frame, box_in, side, plate, cfg, crop=No
     [(photo index, warning)]). A box Dom set in the studio (a photo's bounded box, here)
     is fixed: the layout keeps it as it is, and _fixed_warnings says what it lies over."""
     from app import photolayout, render
+    from app import photopaint
     spec = _photo_spec(order, state, open_frame, "open", box_in, side, crop)
     todo = [i for i, p in enumerate(photos) if _placed(p) and _in_crop(p["spot"], spec.crop)]
     if not todo:
@@ -677,7 +677,7 @@ def _lay_out(order, state, photos, open_frame, box_in, side, plate, cfg, crop=No
         spots.append((x_in + bleed, y_in + bleed))
     fixed = {k: (photos[i]["box"]["dx_in"], photos[i]["box"]["dy_in"])
              for k, i in enumerate(todo) if photos[i]["box"]}
-    frame = render._photo_frame_fracs(spec.photo_frame_style)
+    frame = photopaint.frame_fractions(spec.photo_frame_style)
     got = photolayout.layout(spots, box_in, occ, fixed=fixed, frame=frame)
     if got["layout"] != "open":
         warns = ([(None, PHOTO_FIXED_BAND)]

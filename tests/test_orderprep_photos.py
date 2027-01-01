@@ -444,13 +444,13 @@ def test_holes_are_measured_on_the_frame_in_use(tmp_path, tools, monkeypatch):
 
 
 def test_a_spot_under_the_band_is_outside_the_frame(tmp_path, tools):
-    from app import render
+    from app import photopaint
     d = _band_order(tmp_path)
     state = _prepare(d, tools)
     order = od.load(str(d))
     spec = orderspec.order_spec(order, state)
     pw, ph = state["print_in"]
-    strip = render._band_layout_in(spec, pw, ph)["strip"]
+    strip = photopaint.band_strip_in(spec, (pw, ph))
     x, y = orderspec.sheet_in_to_ground(spec, pw / 2, (strip[1] + strip[3]) / 2)
     from pyproj import Transformer
     lon, lat = Transformer.from_crs(f"EPSG:{state['epsg']}", "EPSG:4326",

@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import re
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, Literal
@@ -19,7 +18,15 @@ from app import provenance, session, wallpaper
 from app.geo import RegionGeo, crs_to_overview_px
 from app.ingest import Track
 from app.regions import Region
-from app.spec import EDITION_MAX, FINAL_DPI, TITLE_MAX_CHARS, CompositionSpec, SpecError, year_span
+from app.spec import (
+    EDITION_MAX,
+    FINAL_DPI,
+    TITLE_MAX_CHARS,
+    CompositionSpec,
+    SpecError,
+    finite_number,
+    year_span,
+)
 
 log = logging.getLogger("tecopa.api")
 
@@ -94,11 +101,6 @@ class EditionRecord:
     sources: tuple[dict[str, Any], ...] = ()
     edition: int = 1
     lineage: tuple[dict[str, Any], ...] = ()
-
-
-def finite_number(v: object, limit: float = sys.float_info.max) -> bool:
-    """True for a finite int or float within [-limit, limit] (rejects bool, NaN, inf, huge int)."""
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= limit
 
 
 def _int_in(v: object, lo: int, hi: int) -> int | None:
