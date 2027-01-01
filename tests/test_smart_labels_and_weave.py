@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from app import render, serialize, route
+from app import fonts, placenames, render, serialize, route
 from app.canvas import Canvas
 from app.spec import CompositionSpec, SpecError
 from conftest import synthetic_region
@@ -80,24 +80,29 @@ def test_weave_oldest_on_top_is_the_other_break():
 
 
 # ---------------------------------------------------------- smart placement helper (no DEM)
-def test_place_point_label_is_centered_when_clear():
-    # nothing placed, no route -> the first (centered) slot wins, no leader (as anchor mode).
-    res = render._place_point_label(200, 200, 60, 20, 3, 300,
-                                    lambda b: True, lambda b: False, None, 400, 400)
-    x0, y0, hl, leader_box = res
-    assert (x0, y0) == (round(200 - 30), round(200 - 10)) and leader_box is None
+def _smart(route=None):
+    """One name at the centre of an empty 400 px sheet."""
+    canvas = Canvas((0, 0, 400, 400), 400, 400, 96)
+    ground = placenames.Ground(canvas, [], placenames.SLOTS, route=route)
+    return placenames.straight("Alpha Peak", fonts.Tracked(fonts.font(12), 0, 3), (200, 200), ground)
 
 
-def test_place_point_label_avoids_the_route():
-    # a horizontal route corridor over the centered slot forces the ring to a clear slot.
+def test_a_straight_name_is_centred_when_clear():
+    found = _smart()
+    assert found.leader is None
+    assert abs((found.box.x0 + found.box.x1) / 2 - 200) <= 1
+    assert abs((found.box.y0 + found.box.y1) / 2 - 200) <= 1
+
+
+def test_a_straight_name_avoids_the_route():
+    # a route across the centred slot, wide enough that the slots beside it are on it too
     route = np.zeros((400, 400), bool)
-    route[190:210, :] = True
-    res = render._place_point_label(200, 200, 60, 20, 3, 300,
-                                    lambda b: True, lambda b: False, route, 400, 400)
-    assert res is not None, "a name should relocate off the route, not drop"
-    x0, y0, hl, leader_box = res
-    assert y0 + 20 <= 190 or y0 >= 210, f"label stayed on the route: y0={y0}"
-    assert leader_box is not None, "a pushed-out slot should carry a leader"
+    route[185:215, :] = True
+    found = _smart(route)
+    assert found is not None, "a name should relocate off the route, not drop"
+    assert found.face.stroke == 3, "a name off the route keeps the plain halo"
+    assert found.box.y1 <= 190 or found.box.y0 >= 210, f"still on the route: {found.box}"
+    assert found.leader is not None, "a pushed-out slot should carry a leader"
 
 
 # ------------------------------------------------------------------ smart placement (render)

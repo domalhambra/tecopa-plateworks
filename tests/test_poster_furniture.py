@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 from app.spec import CompositionSpec
-from app import furniture, render
+from app import furniture, placenames
 from app.canvas import Box, Canvas
 
 
@@ -231,10 +231,8 @@ def _painted(spec, w, h, dpi):
 
 
 def _kept_out(spec, w, h, dpi):
-    from PIL import ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
     mask = np.zeros((h, w), bool)
-    for x0, y0, x1, y1 in render._label_keepout(spec, d, w, h, dpi):
+    for x0, y0, x1, y1 in placenames.sheet_keepout(spec, Canvas.of(spec, dpi), Canvas.of(spec, dpi).box):
         mask[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
     return mask
 

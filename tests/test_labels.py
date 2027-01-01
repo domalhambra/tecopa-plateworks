@@ -6,7 +6,7 @@ import os
 import numpy as np
 from PIL import Image
 
-from app import markers, render
+from app import fonts, markers, placenames, render
 from app.canvas import Canvas
 from app.spec import CompositionSpec
 from conftest import synthetic_region
@@ -58,19 +58,15 @@ def test_labels_on_changes_the_render():
 
 def test_only_in_crop_features_become_candidates():
     spec = _spec(labels=True)
-    out_w, out_h = spec.pixel_size(96)
-    cands = render._label_candidates(_labels_for(spec), {"lakes": [], "rivers": []},
-                                     spec, out_w, out_h)
-    names = {c[2] for c in cands}
+    cands = placenames.candidates(_labels_for(spec), None, Canvas.of(spec, 96))
+    names = {c.text for c in cands}
     assert "Test Range" in names and "Test Peak" in names
     assert "Faraway Peak" not in names, "an off-crop feature must not be a candidate"
 
 def test_candidates_are_ranked_high_first():
     spec = _spec(labels=True)
-    out_w, out_h = spec.pixel_size(96)
-    cands = render._label_candidates(_labels_for(spec), {"lakes": [], "rivers": []},
-                                     spec, out_w, out_h)
-    ranks = [c[0] for c in cands]
+    cands = placenames.candidates(_labels_for(spec), None, Canvas.of(spec, 96))
+    ranks = [placenames.KINDS[c.kind].rank for c in cands]
     assert ranks == sorted(ranks, reverse=True)
 
 def test_collision_avoidance_drops_overlapping_labels():
@@ -100,35 +96,27 @@ def test_label_placement_is_a_faithful_scale_across_dpi():
     mad = np.abs(np.asarray(proof, np.float32) - np.asarray(final_ds, np.float32)).mean()
     assert mad < 3.0, f"labels shift with DPI: MAD {mad:.2f}/255"
 
+def _arc(text, spine, tracking, halo, shortest):
+    face = fonts.Tracked(fonts.font(22), tracking, halo)
+    return placenames.arc(text, face, np.array(spine, float), shortest)
+
 def test_curved_plan_follows_a_diagonal_spine():
     import math
-    from PIL import Image, ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (400, 400)))
-    from app import fonts
-    font = fonts.font(22)
     poly = [(40, 360), (200, 200), (360, 40)]           # up-right diagonal
-    plan = render._curved_plan(d, poly, "RANGE", font, 3, 2, 10)
+    plan = _arc("RANGE", poly, 3, 2, 10)
     assert plan is not None
-    glyphs, box = plan
+    glyphs = plan.glyphs
     xs = [cx for _, cx, _, _ in glyphs]
     assert xs[-1] > xs[0], "text must advance along the path (+x here)"
     angs = [math.degrees(a) for _, _, _, a in glyphs]
     assert all(abs(a - (-45)) < 20 for a in angs), f"glyph tangents should track ~-45deg: {angs}"
 
 def test_curved_plan_falls_back_when_path_too_short():
-    from PIL import Image, ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (200, 200)))
-    from app import fonts
-    font = fonts.font(22)
-    assert render._curved_plan(d, [(0, 0), (6, 0)], "LONGRANGENAME", font, 3, 2, 5) is None
+    assert _arc("LONGRANGENAME", [(0, 0), (6, 0)], 3, 2, 5) is None
 
 def test_reading_direction_flips_leftward_spines():
     # a spine pointing left is reversed so glyphs stay upright and read left-to-right
-    from PIL import Image, ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (400, 200)))
-    from app import fonts
-    font = fonts.font(22)
-    glyphs, _ = render._curved_plan(d, [(360, 100), (40, 100)], "ABCD", font, 2, 2, 5)
+    glyphs = _arc("ABCD", [(360, 100), (40, 100)], 2, 2, 5).glyphs
     xs = [cx for _, cx, _, _ in glyphs]
     assert xs[-1] > xs[0], "leftward spine should have been flipped to read +x"
 
@@ -137,13 +125,9 @@ def test_reading_direction_reads_the_glyph_span_not_the_whole_spine():
     # spine; sampling the whole spine at 25%/75% lands on the backward-splayed arms and
     # flips a label whose own stretch already reads left-to-right. Decide on the glyphs.
     import math
-    from PIL import Image, ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (600, 200)))
-    from app import fonts
-    font = fonts.font(22)
     # a zigzag: long leftward arm, rightward middle (where the text lands), long leftward arm
     poly = [(500, 0), (100, 0), (100, 40), (500, 40), (500, 80), (100, 80)]
-    glyphs, _ = render._curved_plan(d, poly, "RANGE", font, 3, 2, 10)
+    glyphs = _arc("RANGE", poly, 3, 2, 10).glyphs
     xs = [cx for _, cx, _, _ in glyphs]
     mean_cos = sum(math.cos(a) for _, _, _, a in glyphs) / len(glyphs)
     assert mean_cos > 0, f"glyphs render upside down: mean cos {mean_cos:+.3f}"
@@ -153,11 +137,7 @@ def test_near_vertical_spine_reads_top_to_bottom():
     # BALD HILLS: a near-vertical spine leaves cos ~ 0, so the leftward test can't decide.
     # Convention for a rotated map label is top-to-bottom (head tilted right), never
     # bottom-to-top, whichever way the digitised spine happens to run.
-    from PIL import Image, ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (200, 500)))
-    from app import fonts
-    font = fonts.font(22)
-    glyphs, _ = render._curved_plan(d, [(100, 440), (100, 40)], "RANGE", font, 3, 2, 10)
+    glyphs = _arc("RANGE", [(100, 440), (100, 40)], 3, 2, 10).glyphs
     ys = [cy for _, _, cy, _ in glyphs]
     assert ys[-1] > ys[0], f"upward spine should read top-to-bottom: {ys}"
 
@@ -165,12 +145,8 @@ def test_hairpin_spine_falls_back_to_a_straight_label():
     # BALD HILLS: the spine doubles back inside the glyph span, so half the name runs
     # one way and half the other -- unreadable however it's flipped. No reading direction
     # rescues a hairpin; the caller's straight centered label is the only right answer.
-    from PIL import Image, ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (600, 300)))
-    from app import fonts
-    font = fonts.font(22)
     poly = [(100, 100), (400, 100), (400, 140), (100, 140)]      # out and back
-    assert render._curved_plan(d, poly, "RANGE", font, 3, 2, 10) is None
+    assert _arc("RANGE", poly, 3, 2, 10) is None
 
 def test_diagonal_range_is_dpi_stable():
     # the gating risk: rotated-glyph curved labels must still downscale faithfully.
@@ -201,7 +177,7 @@ def test_shipped_region_labels_files_are_wellformed():
         assert d["crs"] == json.load(open(f"regions/{rid}/region.json"))["crs"]
         feats = d["features"]
         assert feats and all({"name", "kind", "coords"} <= set(f) for f in feats)
-        assert all(f["kind"] in render.GEO_KINDS for f in feats)
+        assert all(f["kind"] in placenames.KINDS for f in feats)
 
 
 # ---- the halo is a solid, heavier outline with a soft edge (sample-kit finding #6) ----
@@ -216,10 +192,11 @@ def _halo_sheet(dpi):
     spec = _spec(labels=True)            # title "-", compass off: a clear sheet
     w, h = spec.pixel_size(dpi)
     img = Image.new("RGBA", (w, h), GROUND + (255,))
-    img = render._draw_labels(img, _labels_for(spec), {"lakes": [], "rivers": []},
-                              spec, w, h, dpi)
+    canvas = Canvas.of(spec, dpi)
+    img = placenames.draw(img, placenames.candidates(_labels_for(spec), None, canvas), spec,
+                          canvas, canvas.box)
     rgb = np.asarray(img.convert("RGB")).astype(int)
-    ink = np.abs(rgb - np.array(render.GEO_LABEL_INK)).sum(axis=2) < 90
+    ink = np.abs(rgb - np.array(placenames.INK)).sum(axis=2) < 90
     blue = rgb[..., 2] - rgb[..., 0]     # 170 on bare ground, <= 0 on ink or paper
     return ink, blue
 
@@ -233,7 +210,7 @@ def test_label_halo_is_a_solid_outline_at_least_1_35_pt_wide():
         ink, blue = _halo_sheet(dpi)
         assert ink.sum() > 200
         dist = distance_transform_edt(~ink)
-        ring = (dist >= 1.0) & (dist <= render._pt_to_px(1.35, dpi))
+        ring = (dist >= 1.0) & (dist <= 1.35 * dpi / 72)
         covered = blue < 25
         assert covered[ring].mean() > 0.99, (dpi, float(covered[ring].mean()))
 
@@ -245,8 +222,8 @@ def test_label_halo_feathers_into_the_ground():
     dpi = 300
     ink, blue = _halo_sheet(dpi)
     dist = distance_transform_edt(~ink)
-    solid = render._pt_to_px(render.GEO_HALO_PT, dpi)
-    band = (dist > solid + 1.5) & (dist <= solid + render._pt_to_px(1.0, dpi))
+    solid = placenames.HALO_PT * dpi / 72
+    band = (dist > solid + 1.5) & (dist <= solid + 1.0 * dpi / 72)
     b = blue[band]
     assert 20 < b.mean() < 150, float(b.mean())
     # a feather, not a hard edge with a little antialiasing: most of the band is a

@@ -808,9 +808,9 @@ gap strips included, and the cut drops the gap strips.
 3. Furniture: `_paint_overlays` in `app/render.py`. The title block, the compass, the
    scale bar and the elevation strip are drawn once, in panel 1. Each panel gets its
    own keyline, a panel mark such as `2 / 3` in its lower right corner, and the
-   watermark. `_furniture_scale` sizes the furniture of a set as one panel.
-4. Seams: `_label_keepout` in `app/render.py`. Each seam acts as a sheet edge. The
-   keep-out holds each gap strip and a band `GEO_EDGE_IN` wide on both sides of it,
+   watermark. `furniture.scale` sizes the furniture of a set as one panel.
+4. Seams: `sheet_keepout` in `app/placenames.py`. Each seam acts as a sheet edge. The
+   keep-out holds each gap strip and a band `EDGE_IN` wide on both sides of it,
    and each panel mark. A place name is not cut by a seam and is not drawn behind a
    gap strip. In smart placement, the leader line and the anchor dot of a name stay
    out of a seam band. A photo box and a marker label stay in the panel that holds

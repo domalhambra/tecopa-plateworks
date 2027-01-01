@@ -2,7 +2,7 @@
 """The per-role font seam: naming a role must not move a pixel until a role is bound."""
 import pytest
 
-from app import fonts, render
+from app import fonts, placenames, render
 
 
 def test_an_unbound_role_is_the_very_same_font_object(monkeypatch):
@@ -38,13 +38,13 @@ def test_rebinding_a_role_is_not_served_from_the_cache(monkeypatch):
 
 
 def _capture_curved(monkeypatch):
-    """Spy on _curved_plan: {text: tracking} for every curved label laid."""
+    """Spy on placenames.arc: {text: tracking} for every curved label laid."""
     captured = {}
-    orig = render._curved_plan
-    def spy(d, poly, text, font, tracking, halo, min_len):
-        captured[text] = tracking
-        return orig(d, poly, text, font, tracking, halo, min_len)
-    monkeypatch.setattr(render, "_curved_plan", spy)
+    orig = placenames.arc
+    def spy(text, face, *rest):
+        captured[text] = face.tracking
+        return orig(text, face, *rest)
+    monkeypatch.setattr(placenames, "arc", spy)
     return captured
 
 

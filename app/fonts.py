@@ -18,7 +18,7 @@ Role = Literal["body", "point", "area", "water", "title"]
 Case = Literal["upper", "mixed"]
 ROLES: tuple[Role, ...] = get_args(Role)
 
-type Font = ImageFont.FreeTypeFont | ImageFont.ImageFont
+type Font = ImageFont.FreeTypeFont
 type Fill = int | tuple[int, int, int, int]
 
 DEFAULT_CHAIN = ("Georgia.ttf", "DejaVuSerif.ttf", "DejaVuSans.ttf")
@@ -61,7 +61,9 @@ def _load(override: str, size: int) -> Font:
             return ImageFont.truetype(name, size)
         except OSError:
             continue
-    return ImageFont.load_default(size)
+    default = ImageFont.load_default(size)
+    assert isinstance(default, ImageFont.FreeTypeFont), "Pillow was built without FreeType"
+    return default
 
 
 def font_at(face: str, size: int) -> Font:

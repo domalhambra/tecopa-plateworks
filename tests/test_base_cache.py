@@ -229,7 +229,7 @@ def test_the_furniture_and_track_fields_never_key_the_terrain():
     """Phase 2: labels are drawn AFTER the cached unit, so the sheet furniture, the
     track geometry and the place-name switches stop being terrain inputs -- with place
     names ON as much as off. This replaces the conditional BASE_KEY_MASK_UNLABELLED,
-    which existed only because _draw_labels used to run inside the cached region."""
+    which existed only because the place names used to run inside the cached region."""
     from app import render
     assert not hasattr(render, "BASE_KEY_MASK_UNLABELLED"), (
         "the conditional mask is gone -- fold any new entry into BASE_KEY_MASK_ALWAYS")
@@ -352,7 +352,7 @@ _PHASE2_SPEC_EXTRAS = {
     # overlap, so the fixture sizes the type up until it does.
     #
     # This size has moved once already. It was 26 pt, chosen when the sheet drew six
-    # summit names; GEO_KIND_FLOOR now spends two of the cap's six slots on a lake and a
+    # summit names; placenames.RESERVED now spends two of the cap's six slots on a lake and a
     # river, and the four summits that remain do not collide at 26 pt. Re-measured on
     # real terrain: 0 px at 16 and 18 pt, then 1248 at 19-20, 1312 at 21-24 and beyond.
     # 22 pt sits mid-plateau rather than on the 18->19 cliff.

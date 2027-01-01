@@ -13,7 +13,7 @@ import os
 import numpy as np
 import pytest
 
-from app import render, water
+from app import placenames, render, water
 from app.canvas import Canvas
 from app.spec import CompositionSpec, STYLE_BOUNDS, SpecError
 
@@ -279,27 +279,26 @@ def test_water_gets_a_reserved_share_of_the_label_budget():
     out_w, out_h = spec.pixel_size(150)
     labels = render._load_labels(REGION_DIR)
     hydro = render._load_hydro(REGION_DIR)
-    cands = render._label_candidates(labels, hydro, spec, out_w, out_h)
-    kinds = {k for _, k, _, _, _ in cands}
+    cands = placenames.candidates(labels, hydro, Canvas.of(spec, 150))
+    kinds = {c.kind for c in cands}
     assert "river" in kinds, "fixture must contain river candidates to prove anything"
     cap = max(6, round(spec.print_w_in * spec.print_h_in / 100.0
-                       * render.GEO_LABELS_PER_100IN2))
+                       * placenames.NAMES_PER_100IN2))
     # before: strict rank order starves them
-    by_rank = sorted(cands, key=lambda c: -c[0])
-    assert not any(k == "river" for _, k, _, _, _ in by_rank[:cap])
+    by_rank = sorted(cands, key=lambda c: -placenames.KINDS[c.kind].rank)
+    assert not any(c.kind == "river" for c in by_rank[:cap])
     # after: the floor hoists a couple into contention
-    ordered = render._label_order(cands)
-    assert any(k == "river" for _, k, _, _, _ in ordered[:cap])
+    ordered = placenames.in_turn(cands, 51)
+    assert any(c.kind == "river" for c in ordered[:cap])
 
 
 def test_label_order_preserves_every_candidate_exactly_once():
     spec = _spec()
     out_w, out_h = spec.pixel_size(150)
-    cands = render._label_candidates(render._load_labels(REGION_DIR),
-                                     render._load_hydro(REGION_DIR),
-                                     spec, out_w, out_h)
-    ordered = render._label_order(cands)
-    key = lambda c: (c[0], c[1], c[2])
+    cands = placenames.candidates(render._load_labels(REGION_DIR), render._load_hydro(REGION_DIR),
+                                  Canvas.of(spec, 150))
+    ordered = placenames.in_turn(cands, 51)
+    key = lambda c: (c.kind, c.text)
     assert sorted(map(key, ordered)) == sorted(map(key, cands))
     assert len(ordered) == len(cands)
 
@@ -307,18 +306,14 @@ def test_label_order_preserves_every_candidate_exactly_once():
 def test_label_order_keeps_rank_order_inside_and_outside_the_reserve():
     """The floor changes WHO is considered, never the ranking within either group --
     the strongest names still lead, and the reserve is filled strongest-first too."""
-    cands = [(100, "range", "R", (0, 0), None),
-             (85, "summit", "S1", (0, 0), None),
-             (85, "summit", "S2", (0, 0), None),
-             (66, "lake", "L1", (0, 0), None),
-             (40, "river", "A", (0, 0), None),
-             (40, "river", "B", (0, 0), None),
-             (40, "river", "C", (0, 0), None)]
-    ordered = render._label_order(cands)
-    reserve = render.GEO_KIND_FLOOR.get("river", 0)
-    rivers = [c[2] for c in ordered if c[1] == "river"]
+    cands = [placenames.Name(kind, text, (0, 0)) for kind, text in (
+        ("range", "R"), ("summit", "S1"), ("summit", "S2"), ("lake", "L1"),
+        ("river", "A"), ("river", "B"), ("river", "C"))]
+    ordered = placenames.in_turn(cands, 51)
+    reserve = placenames.RESERVED.count("river")
+    rivers = [c.text for c in ordered if c.kind == "river"]
     assert rivers[:reserve] == ["A", "B"][:reserve]        # reserve filled in order
-    tail_ranks = [c[0] for c in ordered[reserve + render.GEO_KIND_FLOOR.get("lake", 0):]]
+    tail_ranks = [placenames.KINDS[c.kind].rank for c in ordered[reserve + placenames.RESERVED.count("lake"):]]
     assert tail_ranks == sorted(tail_ranks, reverse=True)  # the rest stays ranked
 
 
@@ -375,7 +370,7 @@ def test_a_playa_is_drawn_as_pale_ground_never_as_water():
     m = Image.new("1", (out_w, out_h), 0)
     d = ImageDraw.Draw(m)
     for pan in render._load_playa(PLAYA_REGION)["playas"]:
-        pts = [render._crs_to_px(x, y, spec.crop, out_w, out_h)
+        pts = [Canvas(spec.crop, out_w, out_h, 96).at(x, y)
                for x, y, *_ in pan["coords"]]
         if len(pts) >= 3:
             d.polygon(pts, fill=1)
@@ -456,7 +451,7 @@ def test_the_stipple_grain_does_not_move_with_the_crop_scale():
         m = Image.new("1", (out_w, out_h), 0)
         d = ImageDraw.Draw(m)
         for pan in render._load_playa(PLAYA_REGION)["playas"]:
-            p = [render._crs_to_px(x, y, spec.crop, out_w, out_h)
+            p = [Canvas(spec.crop, out_w, out_h, 96).at(x, y)
                  for x, y, *_ in pan["coords"]]
             if len(p) >= 3:
                 d.polygon(p, fill=1)
@@ -617,31 +612,31 @@ def test_the_water_reserve_can_never_dominate_a_small_sheet():
     six -- on a 9x12 sheet almost nothing but water was ever considered, and smart label
     placement went inert because too few terrain names survived to collide.
 
-    So the reserve is bounded by GEO_FLOOR_MAX_SHARE of the cap, handed out one kind at
+    So the reserve is bounded by RESERVED_SHARE of the cap, handed out one kind at
     a time so a single kind cannot eat the allowance either."""
     kinds = ["range", "summit", "lake", "river", "summit", "lake", "river", "valley"] * 6
-    cands = [(100 - i, k, f"{k}{i}", (0.0, 0.0), None) for i, k in enumerate(kinds)]
+    cands = [placenames.Name(k, f"{k}{i}", (0.0, 0.0)) for i, k in enumerate(kinds)]
     for cap in (6, 9, 12, 20, 51):
-        out = render._label_order(cands, cap)
+        out = placenames.in_turn(cands, cap)
         # how many of the leading run are reserved water names
         lead = 0
         for c in out:
-            if c[1] in render.GEO_KIND_FLOOR and lead < sum(render.GEO_KIND_FLOOR.values()):
+            if c.kind in placenames.RESERVED and lead < len(placenames.RESERVED):
                 lead += 1
             else:
                 break
-        assert lead <= max(1, int(cap * render.GEO_FLOOR_MAX_SHARE)), \
+        assert lead <= max(1, int(cap * placenames.RESERVED_SHARE)), \
             f"cap {cap}: reserve took {lead} slots, more than its share"
-        assert lead <= sum(render.GEO_KIND_FLOOR.values()), \
-            f"cap {cap}: reserve exceeded GEO_KIND_FLOOR itself"
+        assert lead <= len(placenames.RESERVED), \
+            f"cap {cap}: reserve exceeded RESERVED itself"
     # a big sheet still gets the full floor, or the reserve would be pointless
-    big = render._label_order(cands, 51)
-    assert [c[1] for c in big[:4]].count("lake") == 2
-    assert [c[1] for c in big[:4]].count("river") == 2
+    big = placenames.in_turn(cands, 51)
+    assert [c.kind for c in big[:4]].count("lake") == 2
+    assert [c.kind for c in big[:4]].count("river") == 2
     # ...and a small one still gets SOME water, or we are back to the starvation W3 fixed
-    small = render._label_order(cands, 6)
-    assert small[0][1] in render.GEO_KIND_FLOOR
+    small = placenames.in_turn(cands, 6)
+    assert small[0].kind in placenames.RESERVED
     # every candidate survives exactly once, whatever the cap
     for cap in (6, 51):
-        assert sorted(c[2] for c in render._label_order(cands, cap)) == \
-               sorted(c[2] for c in cands)
+        assert sorted(c.text for c in placenames.in_turn(cands, cap)) == \
+               sorted(c.text for c in cands)

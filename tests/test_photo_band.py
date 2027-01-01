@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from app import fonts as font_mod, furniture, markers, panels, photopaint, render
+from app import fonts as font_mod, furniture, markers, panels, photopaint, placenames, render
 from app.canvas import Box, Canvas
 from app.spec import CompositionSpec
 from tests.conftest import synthetic_region
@@ -69,7 +69,7 @@ def _boxes(out, n):
 
 def _keepout(spec, dpi):
     w, h = spec.pixel_size(dpi)
-    return render._label_keepout(spec, ImageDraw.Draw(Image.new("RGBA", (w, h))), w, h, dpi)
+    return placenames.sheet_keepout(spec, Canvas.of(spec, dpi), Box(0, 0, w, h))
 
 
 def _band_height_in(spec):
@@ -186,7 +186,7 @@ def test_band_avoids_seams_on_a_set(tmp_path):
     spec = replace(spec, hotspots=_spots(spec, _photos(tmp_path, 7)), photo_layout="band")
     out = _overlays(spec, dpi)
     boxes = _boxes(out, 7)
-    seams = panels.seam_bands_px(spec, dpi, round(render.GEO_EDGE_IN * dpi))
+    seams = panels.seam_bands_px(spec, dpi, round(placenames.EDGE_IN * dpi))
     for x0, y0, x1, y1 in boxes:
         for s0, _, s1, _ in seams:
             assert x1 < s0 or x0 >= s1                           # no box crosses a seam band
@@ -284,6 +284,13 @@ def _name_at(spot):
          "coords": [[spot["x"], spot["y"]]]}]}
 
 
+def _named(img, spot, spec):
+    """The sheet, at 40 dpi, with the one name at `spot`."""
+    canvas = Canvas.of(spec, 40)
+    return placenames.draw(img, placenames.candidates(_name_at(spot), None, canvas), spec,
+                           canvas, canvas.box)
+
+
 def _frame_px(spec, dpi):
     """The painted frame of the one photo: where photopaint.draw puts its pixels."""
     w, h = spec.pixel_size(dpi)
@@ -319,15 +326,13 @@ def test_a_name_under_an_open_photo_box_is_moved_or_dropped(tmp_path, place, fon
     spec, spot = _boxed_sheet(tmp_path, label_place=place)
     w, h = spec.pixel_size(dpi)
     blank = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    out = np.asarray(render._draw_labels(blank.copy(), _name_at(spot),
-                                         {"lakes": [], "rivers": []}, spec, w, h, dpi))
+    out = np.asarray(_named(blank.copy(), spot, spec))
     x0, y0, x1, y1 = _frame_px(spec, dpi)
     inked = np.any(out[..., :3] != 128, axis=2)
     assert not inked[y0:y1 + 1, x0:x1 + 1].any()
     # without the photo the name sits on its spot: the keep-out is what moved it
     bare = replace(spec, hotspots=[])
-    out = np.asarray(render._draw_labels(blank.copy(), _name_at(spot),
-                                         {"lakes": [], "rivers": []}, bare, w, h, dpi))
+    out = np.asarray(_named(blank.copy(), spot, bare))
     assert np.any(out[..., :3] != 128, axis=2)[y0:y1 + 1, x0:x1 + 1].any()
 
 
@@ -341,8 +346,7 @@ def test_a_smart_leader_and_its_dot_stay_off_an_open_photo_frame(tmp_path, dx_fr
     x0, y0, x1, y1 = _frame_px(spec, dpi)
     near = {"x": spot["x"] + dx_frac * (spec.crop[2] - spec.crop[0]), "y": spot["y"]}
     blank = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    out = np.asarray(render._draw_labels(blank, _name_at(near),
-                                         {"lakes": [], "rivers": []}, spec, w, h, dpi))
+    out = np.asarray(_named(blank, near, spec))
     inked = np.any(out[..., :3] != 128, axis=2)
     assert not inked[y0:y1 + 1, x0:x1 + 1].any()
 
@@ -354,9 +358,7 @@ def test_a_photo_less_sheet_has_no_photo_frames_to_keep_labels_from(tmp_path):
     bare = replace(spec, hotspots=[])
     assert photopaint.open_frames(bare, Canvas.of(bare, 40), Box(0, 0, w, h)) == []
     # and the name sits on its spot, centred, with no leader: smart placement is unchanged
-    out = np.asarray(render._draw_labels(Image.new("RGBA", (w, h), (128, 128, 128, 255)),
-                                         _name_at(spot), {"lakes": [], "rivers": []},
-                                         bare, w, h, 40))
+    out = np.asarray(_named(Image.new("RGBA", (w, h), (128, 128, 128, 255)), spot, bare))
     ys, xs = np.nonzero(np.any(out[..., :3] != 128, axis=2))
     assert xs.min() < w / 2 < xs.max() and ys.min() < h / 2 < ys.max()
 

@@ -1,6 +1,6 @@
 # app/photocaption.py
 """A photo's default caption from the plate's labels.json. Kind ranks copy
-render.GEO_KINDS[kind][2] so this module stays free of app.render."""
+placenames.KINDS[kind].rank so this module stays free of the painters."""
 from __future__ import annotations
 
 import math

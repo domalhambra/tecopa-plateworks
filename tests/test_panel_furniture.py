@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 from PIL import Image, ImageDraw
 
-from app import fonts, furniture, markers, panels, photopaint, render
+from app import fonts, furniture, markers, panels, photopaint, placenames, render
 from app.canvas import Box, Canvas
 from app.spec import CompositionSpec
 
@@ -20,14 +20,13 @@ def _set(n=3, gap=2.0, shape="wide", **kw):
 
 def _keepout(spec, dpi):
     w, h = spec.pixel_size(dpi)
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-    return render._label_keepout(spec, d, w, h, dpi)
+    return placenames.sheet_keepout(spec, Canvas.of(spec, dpi), Box(0, 0, w, h))
 
 
 def test_the_keepout_of_a_set_holds_each_seam_band():
     spec = _set(3, 2.0)
     dpi = 40
-    edge = round(render.GEO_EDGE_IN * dpi)
+    edge = round(placenames.EDGE_IN * dpi)
     rects = _keepout(spec, dpi)
     for band in panels.seam_bands_px(spec, dpi, edge):
         assert band in rects
@@ -39,7 +38,7 @@ def test_the_keepout_of_a_set_holds_each_seam_band():
 def test_the_keepout_of_a_cut_set_holds_a_band_on_each_seam():
     spec = _set(2, 0.0, "tall")
     dpi = 40
-    edge = round(render.GEO_EDGE_IN * dpi)
+    edge = round(placenames.EDGE_IN * dpi)
     seam = panels.panel_rects_px(spec, dpi)[0][2]
     h = spec.pixel_size(dpi)[1]
     assert (seam - edge, 0, seam + edge, h) in _keepout(spec, dpi)

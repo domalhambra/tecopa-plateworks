@@ -4,7 +4,8 @@ import os
 
 import numpy as np
 
-from app import panels, render
+from app import panels, placenames, render
+from app.canvas import Canvas
 from app.spec import CompositionSpec
 from tests.conftest import synthetic_region
 
@@ -90,7 +91,7 @@ def test_no_place_name_is_drawn_in_a_seam_band():
         as_set = _spec(2, gap, labels=True)
         unbroken = _spec(1, gap, labels=True)
         names = _seam_labels(as_set)
-        edge = round(render.GEO_EDGE_IN * DPI)
+        edge = round(placenames.EDGE_IN * DPI)
         band = panels.seam_bands_px(as_set, DPI, edge // 2)[0]
         x0, x1 = band[0], band[2]
         # the control: with one panel the two names do paint in the band
@@ -118,22 +119,12 @@ def _summits_at(spec, x_px, names):
 
 
 def _watch_leaders(monkeypatch):
-    """Each leader that is drawn from now on, as (anchor, label_box)."""
+    """Each leader that is drawn from now on."""
     drawn = []
-    draw = render._draw_leader
-
-    def spy(d, anchor, label_box, dpi):
-        drawn.append((anchor, label_box))
-        return draw(d, anchor, label_box, dpi)
-    monkeypatch.setattr(render, "_draw_leader", spy)
+    draw = placenames.Leader.draw
+    monkeypatch.setattr(placenames.Leader, "draw",
+                        lambda self, d: (drawn.append(self), draw(self, d))[1])
     return drawn
-
-
-def _leader_x(anchor, label_box):
-    """(lo, hi): the x span of a leader's line, as _draw_leader draws it."""
-    ax = anchor[0]
-    tx = min(max(ax, label_box[0]), label_box[2])
-    return min(ax, tx), max(ax, tx)
 
 
 def test_a_leader_stays_in_the_box_the_placement_reads():
@@ -143,9 +134,10 @@ def test_a_leader_stays_in_the_box_the_placement_reads():
                             ((400, 400), (100, 480, 280, 510)),      # pushed down and left
                             ((400, 400), (310, 250, 490, 280))):     # pushed above
             img = Image.new("RGBA", (800, 800), (0, 0, 0, 0))
-            render._draw_leader(ImageDraw.Draw(img, "RGBA"), anchor, box, dpi)
+            leader = placenames.Leader.to(anchor, box, Canvas((0, 0, 1, 1), 800, 800, dpi))
+            leader.draw(ImageDraw.Draw(img, "RGBA"))
             ys, xs = np.nonzero(np.asarray(img)[..., 3])
-            x0, y0, x1, y1 = render._leader_bounds(anchor, box, dpi)
+            x0, y0, x1, y1 = leader.box
             assert x0 <= xs.min() and xs.max() < x1 and y0 <= ys.min() and ys.max() < y1
             slack = 0.1 * dpi + 2                # and the box is not a loose guess
             assert xs.min() - x0 <= slack and x1 - 1 - xs.max() <= slack
@@ -156,7 +148,7 @@ def test_no_leader_or_anchor_dot_is_drawn_in_a_seam_band(monkeypatch):
     for gap in (2.0, 0.0):
         as_set = _spec(2, gap, labels=True, label_place="smart")
         unbroken = _spec(1, gap, labels=True, label_place="smart")
-        edge = round(render.GEO_EDGE_IN * DPI)
+        edge = round(placenames.EDGE_IN * DPI)
         full = panels.seam_bands_px(as_set, DPI, edge)[0]
         band = panels.seam_bands_px(as_set, DPI, edge // 2)[0]
         x0, x1 = band[0], band[2]
@@ -166,7 +158,7 @@ def test_no_leader_or_anchor_dot_is_drawn_in_a_seam_band(monkeypatch):
         plain = _render(_spec(1, gap))
         drawn.clear()
         assert (_render(unbroken, names)[:, x0:x1] != plain[:, x0:x1]).any()
-        assert [a for a, _ in drawn if x0 <= a[0] < x1], gap
+        assert [a for a in drawn if x0 <= a.start[0] < x1], gap
         # the set: no name, no leader and no anchor dot is in the band
         bare = _render(_spec(2, gap))
         drawn.clear()
@@ -179,14 +171,14 @@ def test_no_leader_crosses_a_seam_band(monkeypatch):
     for gap in (2.0, 0.0):
         as_set = _spec(2, gap, labels=True, label_place="smart")
         unbroken = _spec(1, gap, labels=True, label_place="smart")
-        edge = round(render.GEO_EDGE_IN * DPI)
+        edge = round(placenames.EDGE_IN * DPI)
         full = panels.seam_bands_px(as_set, DPI, edge)[0]
         band = panels.seam_bands_px(as_set, DPI, edge // 2)[0]
         x0, x1 = band[0], band[2]
 
         def crossing():
-            return [(a, b) for a, b in drawn
-                    if _leader_x(a, b)[0] < full[2] and _leader_x(a, b)[1] >= full[0]]
+            return [a for a in drawn if min(a.start[0], a.end[0]) < full[2]
+                    and max(a.start[0], a.end[0]) >= full[0]]
 
         # three names anchored in panel 1, next to the band: two fit beside the anchor,
         # and the only free place for a pushed-out name is on the far side of the seam
@@ -210,7 +202,7 @@ def test_a_name_whose_feature_is_in_a_seam_band_is_not_drawn(monkeypatch):
     for gap in (2.0, 0.0):
         as_set = _spec(2, gap, labels=True, label_place="smart")
         unbroken = _spec(1, gap, labels=True, label_place="smart")
-        edge = round(render.GEO_EDGE_IN * DPI)
+        edge = round(placenames.EDGE_IN * DPI)
         full = panels.seam_bands_px(as_set, DPI, edge)[0]
         # the last pixel of the band: a slot up and right of the anchor is clear of it
         names = _summits_at(as_set, full[2] - 1, LONG_NAMES[:1])

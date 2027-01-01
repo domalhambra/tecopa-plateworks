@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 import rasterio
 
-from app import density, render, route
+from app import density, route
 from app.canvas import Canvas
 from app.relief import grain
 from app.ingest import Track
@@ -203,8 +203,6 @@ def test_polyline_projection_matches_the_per_vertex_form():
                  if n else np.zeros((0, 2)))
         canvas = Canvas(crop, out_w, out_h, 96)
         assert canvas.line(track) == [canvas.at(x, y) for x, y in track]
-        assert canvas.line(track) == [render._crs_to_px(x, y, crop, out_w, out_h)
-                                      for x, y in track]
 
 
 # --------------------------------------------------------------------------

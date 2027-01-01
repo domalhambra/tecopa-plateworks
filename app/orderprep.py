@@ -663,7 +663,7 @@ def _lay_out(order, state, photos, open_frame, box_in, side, plate, cfg, crop=No
     [(photo index, warning)]). A box Dom set in the studio (a photo's bounded box, here)
     is fixed: the layout keeps it as it is, and _fixed_warnings says what it lies over."""
     from app import photolayout, render
-    from app import photopaint
+    from app import photopaint, placenames
     spec = _photo_spec(order, state, open_frame, "open", box_in, side, crop)
     todo = [i for i, p in enumerate(photos) if _placed(p) and _in_crop(p["spot"], spec.crop)]
     if not todo:
@@ -685,7 +685,7 @@ def _lay_out(order, state, photos, open_frame, box_in, side, plate, cfg, crop=No
         return got["layout"], {}, warns
     names = [photos[i]["file"] for i in todo]
     seams = (render.panel_geo.seam_bands_px(spec, occ.dpi,
-                                            round(render.GEO_EDGE_IN * occ.dpi))
+                                            round(placenames.EDGE_IN * occ.dpi))
              if render.panel_geo.is_set(spec) else [])
     warns = [(todo[k], w) for k, w in
              _fixed_warnings(spots, got["boxes"], fixed, names, box_in, occ, frame,
