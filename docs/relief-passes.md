@@ -10,7 +10,7 @@ Three techniques have been added to `relief.shaded_relief` so far — terrain de
 shadows + sky occlusion, and Journey Light (a golden split-tone from the journey's own
 sun). Each arrived the same way: three or four new parameters on the signature, a new
 `if knob > 0:` block spliced into the middle of the composition chain, and a matching
-edit at the call site in `render._paint_base`.
+edit at the call site in `terrain.paint`.
 
 That is a lot of pressure on one function. `shaded_relief` is where every poster ever
 printed got its terrain, and the forever-contract says those bytes must survive every
@@ -28,8 +28,8 @@ every existing poster re-stamps byte-identically. Nothing new here — this is t
 additive-defaults rule the whole file format rests on.
 
 **2. A reader, so the knob reaches the relief layer.** `relief.py` deliberately knows
-nothing about `CompositionSpec` — it is the lower layer. Register a reader in
-`render.py` and the value arrives in `frame.extras`:
+nothing about `CompositionSpec` — it is the lower layer. Register a reader with
+`relief_extra` and the value arrives in `frame.extras`:
 
 ```python
 @relief_extra("hachure")

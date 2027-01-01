@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from app import fonts as font_mod, furniture, markers, panels, photopaint, placenames, render
-from app.canvas import Box, Canvas
+from app import fonts as font_mod, furniture, markers, panels, photopaint, placenames, render, terrain
+from app.canvas import Box, Canvas, Sheet
 from app.spec import CompositionSpec
 from tests.conftest import synthetic_region
 
@@ -54,7 +54,7 @@ def _band(tmp_path, n=3, side="top", **kw):
 def _overlays(spec, dpi):
     w, h = spec.pixel_size(dpi)
     blank = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    return np.asarray(render._paint_overlays(blank, spec, np.zeros((h, w)), w, h, dpi))
+    return np.asarray(render.overlays(blank, Sheet.of(spec, dpi), np.zeros((h, w))))
 
 
 def _boxes(out, n):
@@ -236,8 +236,8 @@ def test_occupancy_marks_routes_and_furniture(monkeypatch):
 
     def no_relief(*a, **kw):
         raise AssertionError("occupancy painted the relief")
-    monkeypatch.setattr(render, "shaded_relief", no_relief)
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
+    monkeypatch.setattr(terrain, "shaded_relief", no_relief)
+    occ = render.occupancy(spec, dpi)
     w, h = spec.pixel_size(dpi)
     assert occ.size_px == (w, h) and occ.route.shape == (h, w) and occ.route.dtype == bool
     assert occ.dpi == 20.0
@@ -260,7 +260,7 @@ def test_occupancy_marks_routes_and_furniture(monkeypatch):
 def test_occupancy_of_a_bleed_sheet_reports_its_trim():
     spec = _region_spec(bleed_in=0.125)
     dpi = 20
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
+    occ = render.occupancy(spec, dpi)
     w, h = spec.pixel_size(dpi)
     b = round(0.125 * dpi)
     assert occ.size_px == (w, h) and occ.trim_px == (b, b, w - b, h - b)
@@ -366,8 +366,8 @@ def test_a_photo_less_sheet_has_no_photo_frames_to_keep_labels_from(tmp_path):
 def test_the_layout_occupancy_never_holds_its_own_boxes(tmp_path):
     dpi = 30
     spec, _ = _boxed_sheet(tmp_path)
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
-    bare = render.occupancy(replace(spec, hotspots=[]), REGION_DIR, dpi, cfg=_cfg())
+    occ = render.occupancy(spec, dpi)
+    bare = render.occupancy(replace(spec, hotspots=[]), dpi)
     assert occ.rects == bare.rects
 
 

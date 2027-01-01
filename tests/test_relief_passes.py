@@ -189,16 +189,15 @@ def test_a_pass_may_write_in_place(terrain, clean_registry):
 
 
 def test_render_extras_registry_carries_the_looks_knobs():
-    """render.relief_extra is the spec-side half of the seam: it ships with exactly
+    """relief.relief_extra is the spec-side half of the seam: it ships with exactly
     the looks readers, and they surface the spec's own values."""
-    from app import render
     from app.spec import CompositionSpec
-    assert set(render.RELIEF_EXTRAS) == {"soft_light", "haze"}
+    assert set(relief.RELIEF_EXTRAS) == {"soft_light", "haze"}
     s = CompositionSpec(region_id="x", crs="EPSG:32610",
                         crop=(0, 0, 100, 100), print_w_in=18, print_h_in=24,
                         native_resolution_m=10.0, tracks=[], hotspots=[],
                         soft_light=0.4, haze_strength=0.2)
-    assert render._relief_extras(s) == {"soft_light": 0.4, "haze": 0.2}
+    assert relief.relief_extras(s) == {"soft_light": 0.4, "haze": 0.2}
 
 
 # ---- what the memory trim owes a pass ------------------------------------------------

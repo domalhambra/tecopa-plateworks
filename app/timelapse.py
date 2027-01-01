@@ -8,7 +8,7 @@ holds still. The final frame is the complete poster, pixel-identical to `/api/fi
 (the master invariant, which the tests assert directly).
 
 Cost: the static base (relief / contours / hydro / labels) is painted ONCE via
-`render._paint_base`; each frame re-inks only the route for its prefix onto that base
+`render.base`; each frame re-inks only the route for its prefix onto that base
 (`route.draw` copies the base, so it is never mutated) and re-applies the
 static overlays. A film therefore costs ~one full render plus N cheap route passes.
 
@@ -25,15 +25,14 @@ embed_spec=false share poster. The archival film stays the APNG above.
 from __future__ import annotations
 import dataclasses
 import io
-import json
 import math
 import os
 import shutil
 
 import numpy as np
 
-from app import provenance, render, route, solar
-from app.canvas import Canvas
+from app import provenance, render, route, solar, terrain
+from app.canvas import Sheet
 from app.spec import CompositionSpec
 
 # Idle/overnight gaps longer than this collapse to this length in the reveal clock, so
@@ -129,29 +128,22 @@ def render_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=None,
     deterministic. Memory holds the base + one frame at a time (the encoder consumes
     this generator)."""
     spec.validate(dpi)
-    if cfg is None:
-        with open(os.path.join(region_dir, "region.json")) as f:
-            cfg = json.load(f)
     # bleed seam: content paints the grown sheet, furniture measures from the trim box
     # (a strict no-op at bleed 0 -> the film stays byte-identical to before).
-    paint, trim = render.sheet_geometry(spec, dpi)
-    out_w, out_h = paint.pixel_size(dpi)
-    base_rgb, lum = render._paint_base(paint, dpi, region_dir, cfg, hydro=hydro,
-                                            labels=labels, trim=trim)
+    sheet, plate = Sheet.of(spec, dpi), terrain.Plate(region_dir, cfg, hydro, labels)
+    paint, canvas = sheet.paint, sheet.canvas
+    base_rgb, lum = render.base(sheet, plate)
     # DEM-derived Journey Light layers (None unless the knob is on): pure functions of the
     # spec + plate, so one computation serves every frame and the last frame stays
     # pixel-equal to the still (coloring/profile survive into the film byte-for-byte).
-    colours = route.track_colours(paint, region_dir, cfg)
-    canvas = Canvas(paint.crop, out_w, out_h, dpi)
-    profile = route.profile(paint, region_dir, cfg)
+    colours = route.track_colours(paint, region_dir, plate.cfg)
+    profile = route.profile(paint, region_dir, plate.cfg)
     if plan is None:
         plan = frame_plan(spec)
     for groups in plan:
         strands = route.strands(paint, canvas, groups, colours)
         img = route.draw(base_rgb, paint, canvas, groups, strands)
-        yield render._paint_overlays(img, spec, lum, out_w, out_h, dpi,
-                                     watermark=False, profile=profile,
-                                     paint=paint, trim=trim)
+        yield render.overlays(img, sheet, lum, profile=profile)
 
 
 # ---- progressive reveal: the smooth "drawing pen" for the social-preview mockups ----
@@ -213,22 +205,16 @@ def progressive_frames(spec: CompositionSpec, dpi: int, region_dir: str, cfg=Non
     whole trip smoothly. The last frame is pixel-equal to `render.rasterize(spec)`.
     Yields RGB frames; memory holds the base plus one frame at a time."""
     spec.validate(dpi)
-    if cfg is None:
-        with open(os.path.join(region_dir, "region.json")) as f:
-            cfg = json.load(f)
     # bleed seam: partials derive from the grown paint-spec so their crop maps to the
     # canvas the base was painted on; furniture measures from the trim box (no-op at 0).
-    paint, trim = render.sheet_geometry(spec, dpi)
-    out_w, out_h = paint.pixel_size(dpi)
-    base_rgb, lum = render._paint_base(paint, dpi, region_dir, cfg, hydro=hydro,
-                                            labels=labels, trim=trim)
-    canvas = Canvas(paint.crop, out_w, out_h, dpi)
+    sheet, plate = Sheet.of(spec, dpi), terrain.Plate(region_dir, cfg, hydro, labels)
+    paint, canvas = sheet.paint, sheet.canvas
+    base_rgb, lum = render.base(sheet, plate)
     for partial in progressive_reveal(paint, n_frames):
         groups = route.journeys(partial)
         img = route.draw(base_rgb, partial, canvas, groups,
                          route.strands(partial, canvas, groups, None))
-        yield render._paint_overlays(img, partial, lum, out_w, out_h, dpi,
-                                     watermark=False, paint=partial, trim=trim)
+        yield render.overlays(img, dataclasses.replace(sheet, spec=partial, paint=partial), lum)
 
 
 # ---- Journey Light film (v1.9): the sun travels with the hike (share-twins only) ----
@@ -296,32 +282,26 @@ def journey_light_frames(spec: CompositionSpec, track_times, anchor, dpi: int,
     seasonal (multi-day) reveals by point budget under a sun that drifts across the dates.
     Recomputes the base per frame with that frame's sun (the N x cost). Yields RGB frames -- WebP/MP4 encode only."""
     spec.validate(dpi)
-    if cfg is None:
-        with open(os.path.join(region_dir, "region.json")) as f:
-            cfg = json.load(f)
     # bleed seam: the reveal partials + per-frame base derive from the grown paint-spec;
     # furniture measures from the trim box (a strict no-op at bleed 0).
-    paint, trim = render.sheet_geometry(spec, dpi)
-    out_w, out_h = paint.pixel_size(dpi)
+    sheet, plate = Sheet.of(spec, dpi), terrain.Plate(region_dir, cfg, hydro, labels)
+    paint, canvas = sheet.paint, sheet.canvas
     n_frames = max(FRAMES_BOUNDS[0], min(int(n_frames), FRAMES_BOUNDS[1]))
     span = anchor["tmax_unix"] - anchor["tmin_unix"]
     mode = motion if motion != "auto" else ("diurnal" if span <= 86400.0 else "seasonal")
     reveal = (time_reveal(paint, track_times, n_frames) if mode == "diurnal"
               else progressive_reveal(paint, n_frames))
     schedule = solar.sun_schedule(anchor, len(reveal), mode)
-    canvas = Canvas(paint.crop, out_w, out_h, dpi)
     for fspec0, (az, alt) in zip(reveal, schedule):
         fspec = dataclasses.replace(fspec0, light_mode="journey",
                                     sun_azimuth_deg=az, sun_altitude_deg=alt)
-        base_rgb, lum = render._paint_base(fspec, dpi, region_dir, cfg,
-                                                hydro=hydro, labels=labels, trim=trim)
-        prof = route.profile(fspec, region_dir, cfg)
+        frame = dataclasses.replace(sheet, spec=fspec, paint=fspec)
+        base_rgb, lum = render.base(frame, plate)
+        prof = route.profile(fspec, region_dir, plate.cfg)
         groups = route.journeys(fspec)
         img = route.draw(base_rgb, fspec, canvas, groups, route.strands(
-            fspec, canvas, groups, route.track_colours(fspec, region_dir, cfg)))
-        yield render._paint_overlays(img, fspec, lum, out_w, out_h, dpi,
-                                     watermark=False, profile=prof,
-                                     paint=fspec, trim=trim)
+            fspec, canvas, groups, route.track_colours(fspec, region_dir, plate.cfg)))
+        yield render.overlays(img, frame, lum, profile=prof)
 
 
 def _durations(n: int, step_ms: int, hold_ms: int, leader_ms: int) -> list:

@@ -27,8 +27,7 @@ import numpy as np
 
 from . import relief
 from .relief import (CAST_LIGHT_FLOOR, HAZE, HILLSHADE_GAMMA, MULTIDIR_MAX,
-                     SHADOW_FLOOR, register_relief_pass, shade_from)
-from .render import relief_extra
+                     SHADOW_FLOOR, register_relief_pass, relief_extra, shade_from)
 
 HAZE_KNOB_MAX = 0.30      # haze on the lowest ground at knob 1.0 (deliberate, so it
                           # reaches past the depth ramp's automatic 0.18)
@@ -101,13 +100,10 @@ def _haze(img, frame):
     return img
 
 
-def register():
-    """Idempotent (register replaces by name): the import-time call below sets the
-    shipped state; tests that empty the registry call this to restore it."""
+def register() -> None:
+    """Put the shipped passes in the registry. app/render.py calls this, and so does a test
+    that emptied the registry."""
     register_relief_pass("light", "soft-light", _soft_light,
                          enabled=lambda f: f.extras.get("soft_light", 0.0) > 0)
     register_relief_pass("finish", "haze", _haze,
                          enabled=lambda f: f.extras.get("haze", 0.0) > 0)
-
-
-register()

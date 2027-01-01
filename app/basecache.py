@@ -3,14 +3,14 @@
 
 The studio is a live design tool: every knob in the appearance sidebar stales the
 proof, and a proof is a full render from the DEM up. But ~90% of that render is
-`render._paint_terrain` -- the terrain layer -- and most knobs cannot change it.
+`terrain.paint` -- the terrain layer -- and most knobs cannot change it.
 Measured on an 18x24 sheet: caching it takes a knob drag from 6.4s to 0.9s at 96 dpi
 and from 26.6s to 5.3s at 200 dpi, so the progressive draft+refine pair a single knob
 costs drops from ~33s to ~6s.
 
 This module is only the STORE, and it now backs two layers of the proof loop: the
-painted terrain (`render.base_cache_key`) and, above it, the inked route
-(`render.ink_cache_key`). What may be reused, and when, lives with each key --
+painted terrain (`cachekeys.ground`) and, above it, the inked route
+(`cachekeys.ink`). What may be reused, and when, lives with each key --
 deliberately kept next to the painter whose inputs it describes. The two run as
 separate instances with separate budgets because their entries differ by ~50x in size
 and nothing is gained by making them compete for one.
@@ -18,7 +18,7 @@ and nothing is gained by making them compete for one.
 Bounded by BYTES, not entry count: a 200 dpi refine is over four times its 96 dpi draft.
 
 Process-local on purpose, the same posture as jobs.ThreadJobQueue. A shared or
-cross-process cache would first have to upgrade render._plate_fingerprint from an mtime
+cross-process cache would first have to upgrade cachekeys.plate_stamp from an mtime
 to a real content hash.
 """
 from __future__ import annotations
@@ -40,7 +40,7 @@ log = logging.getLogger("tecopa.basecache")
 # and nothing ever hits. TECOPA_BASE_CACHE_MB=0 disables it outright.
 DEFAULT_MB = 512
 
-# The route-ink cache's budget (render.ink_cache_key), which the same store backs.
+# The route-ink cache's budget (cachekeys.ink), which the same store backs.
 #
 # The quantity that sizes THIS one is the journey count, not the sheet. A weave
 # composites one strand per journey and the entry is the sum over strands, so it grows

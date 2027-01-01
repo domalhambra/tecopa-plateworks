@@ -20,7 +20,7 @@ import dataclasses
 import numpy as np
 import pytest
 
-from app import basecache, render, route
+from app import basecache, cachekeys, render, route, terrain
 from app.canvas import Canvas
 from app.spec import CompositionSpec
 from tests.test_base_cache import REGION_DIR, _cfg, _live_spec, _perturb
@@ -87,7 +87,7 @@ def test_a_strand_is_read_only():
 # ---- the key and its mask contract -------------------------------------------------
 
 def _key(spec, dpi=DPI):
-    return render.ink_cache_key(spec, dpi, REGION_DIR, _cfg())
+    return cachekeys.ink(spec, dpi, terrain.Plate(REGION_DIR, _cfg()))
 
 
 def test_every_unmasked_spec_field_changes_the_ink_key():
@@ -97,7 +97,7 @@ def test_every_unmasked_spec_field_changes_the_ink_key():
     stale route under a fresh sheet."""
     base = _spec()
     key = _key(base)
-    masked = set(render.INK_KEY_MASK_ALWAYS)
+    masked = set(cachekeys.OFF_THE_ROUTE)
     for f in dataclasses.fields(CompositionSpec):
         alt = _perturb(base, f.name)
         if f.name in masked:
@@ -140,10 +140,10 @@ def test_every_masked_field_leaves_the_ink_byte_identical(name):
     sheet -- a proof that stopped predicting the print."""
     spec = _spec(**_MASK_INK_CASES[name])
     want = _layers(spec)
-    for field in render.INK_KEY_MASK_ALWAYS:
+    for field in cachekeys.OFF_THE_ROUTE:
         assert _same_layers(_layers(_perturb(spec, field)), want), (
             f"{field} is masked but MOVES THE ROUTE INK -- the cache would serve a "
-            f"stale layer for it. Remove it from INK_KEY_MASK_ALWAYS.")
+            f"stale layer for it. Remove it from cachekeys.OFF_THE_ROUTE.")
 
 
 def test_the_route_fields_left_in_the_key_really_do_move_the_ink():
@@ -154,7 +154,7 @@ def test_the_route_fields_left_in_the_key_really_do_move_the_ink():
     want = _layers(spec)
     for field in ("track_rgb", "track_color_by", "track_weave", "tracks",
                   "track_days", "track_width_pt"):
-        assert field not in render.INK_KEY_MASK_ALWAYS
+        assert field not in cachekeys.OFF_THE_ROUTE
         if field == "track_rgb":            # only reaches the layer through the field
             spec_c = _spec(track_color_by="elevation")
             assert not _same_layers(_layers(_perturb(spec_c, field)), _layers(spec_c))

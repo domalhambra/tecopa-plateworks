@@ -156,7 +156,7 @@ import hashlib, json, os, platform, sys
 from PIL import features
 import numpy, scipy, rasterio, pyproj
 from pyproj import datadir
-from app import render
+from app import fonts
 def tree(d):
     h = hashlib.sha256()
     for root, dirs, files in os.walk(d):
@@ -178,7 +178,7 @@ for dist in md.distributions():
                                          "uv_cache.json", "RECORD")))
     wheels[dist.metadata["Name"].lower()] = hashlib.sha256("\n".join(keep).encode()).hexdigest()[:16]
 gdal = os.path.join(os.path.dirname(rasterio.__file__), "gdal_data")
-f = render._load_font(None, 24)
+f = fonts.font(24)
 font = getattr(f, "path", None)
 font_sha = hashlib.sha256(open(font, "rb").read()).hexdigest() if font else None
 print(json.dumps({"must": {

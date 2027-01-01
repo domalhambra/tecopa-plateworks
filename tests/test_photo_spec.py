@@ -118,8 +118,8 @@ def test_non_dict_hotspots_do_not_break_the_bound():
 
 def test_the_layout_fields_leave_the_terrain_and_route_keys_alone():
     # photo_layout / photo_band_side change the overlay only (docs/changing-things.md)
-    from app import render
-    assert "photo_layout" in render.BASE_KEY_MASK_ALWAYS
-    assert "photo_band_side" in render.BASE_KEY_MASK_ALWAYS
-    assert "photo_layout" in render.INK_KEY_MASK_ALWAYS
-    assert "photo_band_side" in render.INK_KEY_MASK_ALWAYS
+    from app import cachekeys
+    assert "photo_layout" in cachekeys.OFF_THE_GROUND
+    assert "photo_band_side" in cachekeys.OFF_THE_GROUND
+    assert "photo_layout" in cachekeys.OFF_THE_ROUTE
+    assert "photo_band_side" in cachekeys.OFF_THE_ROUTE

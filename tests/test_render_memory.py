@@ -57,7 +57,7 @@ import tracemalloc
 import numpy as np
 import pytest
 
-from app import contours, relief, render
+from app import contours, relief, render, terrain
 from app.spec import CompositionSpec
 from tests.conftest import synthetic_region
 
@@ -96,8 +96,8 @@ def _spec(width_m, **kw):
 # the span has no other seam at the place that matters. Each is replaced for the
 # length of one measurement and put back (see `seams`).
 SPANS = (
-    (render, "shaded_relief", "relief"),        # the name render calls the relief by
-    (render, "_biome_layers", "land cover"),    # called once, inside base_colour
+    (terrain, "shaded_relief", "relief"),       # the name terrain calls the relief by
+    (terrain, "biome_layers", "land cover"),    # called once, inside base_colour
     (relief, "hillshade", "hillshade"),         # the archival light, and the journey sun
     (relief, "_shadow_terms", "shadow"),
     (relief, "_depth_atmosphere", "depth"),
@@ -243,7 +243,7 @@ MEASURED = {
     },
     "land cover and contours": {    # the whole peak: 75.26
         "relief in -> land cover in": (15.05, 10.04),
-        "land cover in -> land cover out": (42.65, 20.07),
+        "land cover in -> land cover out": (37.63, 20.07),
         "land cover out -> color": (20.15, -5.02),
         "color -> hillshade in": (25.09, 10.04),
         "hillshade in -> hillshade out": (20.07, 5.02),
@@ -319,7 +319,7 @@ def test_a_final_holds_few_live_bytes_for_each_pixel(case):
     width_m, fields, _bound = CASES[case]
     spec = _spec(width_m, **fields)
     if case == "terrain depth":
-        assert render._terrain_depth(spec) > 0.2, "this crop must switch the depth pass on"
+        assert terrain.depth(spec) > 0.2, "this crop must switch the depth pass on"
     wrong = problems(case, *measure(spec))
     assert not wrong, (
         f"{case}: live bytes for each output pixel of a 9 x 12 in final, by segment of "

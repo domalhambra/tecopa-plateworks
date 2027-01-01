@@ -759,7 +759,7 @@ two corrections in the blockquote at the end of "The three moving parts" govern 
 they disagree.
 
 1. `app/spec.py`: the new field on `CompositionSpec`, with its pre-feature default.
-2. `app/render.py`: read it through `relief_extra`.
+2. Register a reader for it with `relief_extra`, in `app/relief.py`.
 3. Register the pass with `register_relief_pass` in `app/relief.py`, at its stage.
    `app/looks.py` is the shipped template.
 4. `app/static/controls.js`: one `CONTROLS` entry, so the inspector, palette, presets
@@ -780,10 +780,10 @@ they disagree.
    `tests/fixtures/` must still load. `tests/test_provenance.py` reads three of them.
    `tests/test_editions.py`, `tests/test_timelapse.py` and
    `tests/test_wallpaper_api.py` read the rest.
-5. A knob that reaches the terrain must miss `render.base_cache_key`. A furniture knob
+5. A knob that reaches the terrain must miss `cachekeys.ground`. A furniture knob
    must hit it. `tests/test_base_cache.py` and `tests/test_ink_cache.py` judge that.
    `photo_layout` and `photo_band_side` change the overlay only, so both sit in
-   `BASE_KEY_MASK_ALWAYS` and `INK_KEY_MASK_ALWAYS`. `tests/test_photo_spec.py` judges
+   `OFF_THE_ROUTE` in `app/cachekeys.py`, which both keys leave out. `tests/test_photo_spec.py` judges
    them and the hotspot keys `box`, `crop` and `source`.
 
 ## Change a panel set
@@ -805,7 +805,7 @@ gap strips included, and the cut drops the gap strips.
 2. The rules of a set: `validate` in `app/spec.py`. A set has four sheets for each gap:
    two or three panels, 22 in across or 17 in across. `validate` refuses any other
    sheet, a gap that is not exactly 0, 2 or 4, a bleed, and a wallpaper.
-3. Furniture: `_paint_overlays` in `app/render.py`. The title block, the compass, the
+3. Furniture: `overlays` in `app/render.py`. The title block, the compass, the
    scale bar and the elevation strip are drawn once, in panel 1. Each panel gets its
    own keyline, a panel mark such as `2 / 3` in its lower right corner, and the
    watermark. `furniture.scale` sizes the furniture of a set as one panel.

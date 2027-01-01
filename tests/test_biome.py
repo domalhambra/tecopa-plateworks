@@ -11,7 +11,8 @@ import rasterio
 from rasterio.transform import from_bounds
 
 from app.spec import CompositionSpec
-from app import relief, render
+from app import relief, render, terrain
+from app.canvas import Canvas
 
 
 def _ramp(h=240, w=200, lo=1000.0, hi=2000.0):
@@ -93,6 +94,10 @@ def test_rasterize_biome_tints_with_landcover(tmp_path):
     assert gf(tinted) > gf(plain), "evergreen cover did not read greener"
 
 
+def _window(bounds, shape):
+    return terrain.Window(tuple(bounds), shape, (slice(None), slice(None)))
+
+
 def test_biome_layers_registration_and_edges(tmp_path):
     # a half-forest / half-shrub landcover: the tint field must place each class on
     # its own side (registration) with a softened boundary (no hard 30 m stairstep)
@@ -104,7 +109,7 @@ def test_biome_layers_registration_and_edges(tmp_path):
     with rasterio.open(os.path.join(d, "landcover.tif"), "w", **prof) as f:
         f.write(lc, 1)
     shape = (240, 240)
-    out = render._biome_layers(d, cfg, tuple(b), (20, 20), shape, dpi=96)
+    out = terrain.biome_layers(terrain.Plate(d, cfg), _window(b, shape), 96)
     assert out is not None
     tint, weight = out
     ever = np.array(relief.BIOME_TINT[42], np.float32) / 255.0
@@ -120,27 +125,28 @@ def test_biome_layers_registration_and_edges(tmp_path):
 
 def test_biome_layers_none_when_absent(tmp_path):
     d, cfg, b = _write_region(str(tmp_path), "none", with_landcover=False)
-    assert render._biome_layers(d, cfg, tuple(b), (10, 10), (120, 120), 96) is None
+    assert terrain.biome_layers(terrain.Plate(d, cfg), _window(b, (120, 120)), 96) is None
 
 
 def test_the_land_cover_is_read_once_when_on_and_never_when_off(tmp_path, monkeypatch):
-    # _paint_terrain hands the land cover to the relief as a function, so the two
+    # terrain.paint hands the land cover to the relief as a function, so the two
     # planes are freed inside the colour blend (the memory trim). The function must
     # run once for a sheet with the tint on, and never for a sheet with it off.
     d, cfg, b = _write_region(str(tmp_path), "lc", with_landcover=True, lc_class=42)
     spec = dataclasses.replace(_spec(b), print_w_in=3, print_h_in=3)
     calls = []
-    real = render._biome_layers
+    real = terrain.biome_layers
 
     def counted(*a, **k):
-        calls.append(a[4])                           # the window's shape
+        calls.append(a[1].shape)
         return real(*a, **k)
 
-    monkeypatch.setattr(render, "_biome_layers", counted)
+    monkeypatch.setattr(terrain, "biome_layers", counted)
     hydro = {"lakes": [], "rivers": []}
-    off, _ = render._paint_terrain(spec, 96, d, cfg, hydro=hydro)
+    plate = terrain.Plate(d, cfg, hydro=hydro)
+    off = terrain.paint(spec, Canvas.of(spec, 96), plate)
     assert calls == []
     spec.biome = True
-    on, _ = render._paint_terrain(spec, 96, d, cfg, hydro=hydro)
+    on = terrain.paint(spec, Canvas.of(spec, 96), plate)
     assert len(calls) == 1 and min(calls[0]) > 3 * 96, "one read, on the padded window"
     assert not np.array_equal(np.asarray(off), np.asarray(on))

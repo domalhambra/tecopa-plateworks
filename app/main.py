@@ -17,7 +17,7 @@ from app.spec import (CompositionSpec, SpecError, FINAL_DPI, year_span)
 # the cartouche's data-credit line; an order's default spec (app/orderspec.py) takes it
 # from the same module, which never imports this one
 from app.credit import CREDIT_DATASETS, credit_line  # noqa: F401
-from app import session, render, regions, blobs, jobs, logconfig, provenance, wallpaper, timelapse, solar
+from app import session, render, regions, blobs, jobs, logconfig, provenance, wallpaper, timelapse, solar, terrain
 from app import basecache, debug, icc, reopen
 from app import panels as panel_geo
 from app import regionbuild
@@ -325,8 +325,8 @@ def _render_bundle_to_blob(items, region_dir, key, cfg, sources, embed_spec, lin
     proofed) is skipped and named in SKIPPED.txt -- one bad device must not void the
     zip. All devices failing = a real error."""
     import zipfile
-    hydro = render._load_hydro(region_dir)
-    labels = (render._load_labels(region_dir)
+    hydro = terrain.read_asset(region_dir, "hydro.json")
+    labels = (terrain.read_asset(region_dir, "labels.json")
               if any(spec.labels for spec, _ in items) else None)
     buf = io.BytesIO()
     skipped = []
@@ -1028,8 +1028,8 @@ async def wallpapers_submit(session_id: str = Form(...), presets: str = Form(...
         # proofed, and a render-time OffDemError would only surface inside the zip's
         # SKIPPED.txt -- probing here keeps the response's `skipped` list (which the
         # UI shows) the complete truth. The worker's per-item catch stays as backstop.
-        nan_frac = render._offdem_fraction(region.dir, region.cfg, pspec.crop)
-        if nan_frac > render.MAX_OFFDEM_NAN_FRAC:
+        nan_frac = terrain.off_dem(terrain.Plate(region.dir, region.cfg), pspec.crop)
+        if nan_frac > terrain.MAX_OFF_DEM:
             skipped.append({"preset": pid, "reason":
                             f"the re-fit frame extends past the region's elevation "
                             f"data ({nan_frac * 100:.0f}% has no DEM coverage)"})
@@ -1104,8 +1104,8 @@ def _timelapse_target(spec, region, wallpaper_preset, dpi):
         except SpecError as e:
             raise HTTPException(422, str(e))
         # the re-fit crop was never proofed: off-DEM probe now (as wallpapers_submit does)
-        nan_frac = render._offdem_fraction(region.dir, region.cfg, tspec.crop)
-        if nan_frac > render.MAX_OFFDEM_NAN_FRAC:
+        nan_frac = terrain.off_dem(terrain.Plate(region.dir, region.cfg), tspec.crop)
+        if nan_frac > terrain.MAX_OFF_DEM:
             raise HTTPException(422, f"the {preset.name} frame extends past the region's "
                                 f"elevation data ({nan_frac * 100:.0f}% has no DEM coverage)")
         return tspec, tspec.final_dpi()

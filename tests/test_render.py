@@ -86,17 +86,17 @@ def test_proof_track_treatment_is_a_faithful_scale_of_final():
 def test_terrain_depth_scale_keying():
     # the depth strength is a pure function of the DPI-independent map scale: off at
     # county scale (where every other relief test renders), full at corridor scale.
-    from app.render import _terrain_depth
+    from app.terrain import depth
     def mk(crop_w_m, print_w, td=1.0):
         return CompositionSpec(region_id="x", crs="EPSG:32611",
                                crop=(0, 0, crop_w_m, crop_w_m * 2 / 3),
                                print_w_in=print_w, print_h_in=print_w * 2 / 3,
                                native_resolution_m=30, tracks=[], hotspots=[],
                                seed=7, terrain_depth=td)
-    assert _terrain_depth(mk(27000, 9)) == 0.0        # ~1:118k -> no-op
-    assert _terrain_depth(mk(437000, 36)) == 1.0      # ~1:478k -> full
-    assert abs(_terrain_depth(mk(437000, 36, td=0.5)) - 0.5) < 1e-9
-    assert _terrain_depth(mk(437000, 36, td=0.0)) == 0.0   # client can force it off
+    assert depth(mk(27000, 9)) == 0.0        # ~1:118k -> no-op
+    assert depth(mk(437000, 36)) == 1.0      # ~1:478k -> full
+    assert abs(depth(mk(437000, 36, td=0.5)) - 0.5) < 1e-9
+    assert depth(mk(437000, 36, td=0.0)) == 0.0   # client can force it off
 
 def test_terrain_depth_changes_relief_at_corridor_scale():
     # end-to-end: a corridor-scale render with the depth pass on differs from the same
@@ -119,11 +119,11 @@ def test_terrain_depth_changes_relief_at_corridor_scale():
 def test_shadow_res_m_is_dpi_independent():
     # the shadow working grid is a pure function of the spec (96 samples per print
     # inch), never the render DPI -- proof and final ray-march the same terrain.
-    from app.render import _shadow_res_m
+    from app.terrain import shadow_res_m
     spec = CompositionSpec(region_id="x", crs="EPSG:32611",
                            crop=(0, 0, 86400, 57600), print_w_in=24, print_h_in=16,
                            native_resolution_m=10, tracks=[], hotspots=[], seed=7)
-    assert abs(_shadow_res_m(spec) - 86400 / (24 * 96)) < 1e-9   # 37.5 m/sample
+    assert abs(shadow_res_m(spec) - 86400 / (24 * 96)) < 1e-9   # 37.5 m/sample
     # no dpi anywhere in the function: same value regardless of render size
 
 def test_shadow_strength_changes_the_render():

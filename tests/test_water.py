@@ -13,7 +13,7 @@ import os
 import numpy as np
 import pytest
 
-from app import placenames, render, water
+from app import placenames, render, terrain, water
 from app.canvas import Canvas
 from app.spec import CompositionSpec, STYLE_BOUNDS, SpecError
 
@@ -87,7 +87,7 @@ def test_vignette_pales_the_shore_and_deepens_the_open_water():
     cfg = _cfg()
     spec = _spec(water_depth=1.0)
     canvas = Canvas.of(spec, 150)
-    hydro = render._load_hydro(REGION_DIR)
+    hydro = terrain.read_asset(REGION_DIR, "hydro.json")
     mask, t = water.depth_field(water.parse_rings(hydro, "lakes", canvas), canvas)
     assert mask.any(), "the fixture must actually contain water"
 
@@ -115,7 +115,7 @@ def test_depth_field_is_dpi_stable():
     same depth, so the field is compared at two dpi on the ground, not in pixels."""
     from scipy.ndimage import zoom
     spec = _spec(water_depth=1.0)
-    hydro = render._load_hydro(REGION_DIR)
+    hydro = terrain.read_asset(REGION_DIR, "hydro.json")
     fine = Canvas.of(spec, 150)
     coarse = Canvas.of(spec, 75)
     m_f, t_f = water.depth_field(water.parse_rings(hydro, "lakes", fine), fine)
@@ -138,7 +138,7 @@ def test_vignette_composites_only_the_water_pixels():
     from PIL import Image
     spec = _spec(water_depth=1.0)
     canvas = Canvas.of(spec, 150)
-    hydro = render._load_hydro(REGION_DIR)
+    hydro = terrain.read_asset(REGION_DIR, "hydro.json")
     lakes = water.parse_rings(hydro, "lakes", canvas)
     mask, _ = water.depth_field(lakes, canvas)
     water_frac = mask.mean()
@@ -159,7 +159,7 @@ def test_depth_field_stays_bounded_in_memory():
     The field is computed on a decimated grid at a CONSTANT ground resolution instead --
     relief._blur's argument for wide kernels, applied to the distance transform."""
     spec = _spec(water_depth=1.0)
-    hydro = render._load_hydro(REGION_DIR)
+    hydro = terrain.read_asset(REGION_DIR, "hydro.json")
     canvas = Canvas.of(spec, 150)
     lakes = water.parse_rings(hydro, "lakes", canvas)
     calls = {}
@@ -277,8 +277,8 @@ def test_water_gets_a_reserved_share_of_the_label_budget():
     small per-kind floor reserves a few slots without reordering the rest."""
     spec = _spec(labels=True, label_place="smart")
     out_w, out_h = spec.pixel_size(150)
-    labels = render._load_labels(REGION_DIR)
-    hydro = render._load_hydro(REGION_DIR)
+    labels = terrain.read_asset(REGION_DIR, "labels.json")
+    hydro = terrain.read_asset(REGION_DIR, "hydro.json")
     cands = placenames.candidates(labels, hydro, Canvas.of(spec, 150))
     kinds = {c.kind for c in cands}
     assert "river" in kinds, "fixture must contain river candidates to prove anything"
@@ -295,7 +295,7 @@ def test_water_gets_a_reserved_share_of_the_label_budget():
 def test_label_order_preserves_every_candidate_exactly_once():
     spec = _spec()
     out_w, out_h = spec.pixel_size(150)
-    cands = placenames.candidates(render._load_labels(REGION_DIR), render._load_hydro(REGION_DIR),
+    cands = placenames.candidates(terrain.read_asset(REGION_DIR, "labels.json"), terrain.read_asset(REGION_DIR, "hydro.json"),
                                   Canvas.of(spec, 150))
     ordered = placenames.in_turn(cands, 51)
     key = lambda c: (c.kind, c.text)
@@ -327,7 +327,7 @@ def _playa_spec(**kw):
     inside the DEM -- Honey Lake's pan sits against the plate's edge, and an unclamped
     frame trips the off-DEM guard (11% uncovered) rather than testing anything."""
     cfg = _cfg(PLAYA_REGION)
-    playa = render._load_playa(PLAYA_REGION)
+    playa = terrain.read_asset(PLAYA_REGION, "playa.json")
     def _area(p):
         c = np.asarray(p["coords"], float)
         x, y = c[:, 0], c[:, 1]
@@ -369,7 +369,7 @@ def test_a_playa_is_drawn_as_pale_ground_never_as_water():
     from PIL import Image, ImageDraw
     m = Image.new("1", (out_w, out_h), 0)
     d = ImageDraw.Draw(m)
-    for pan in render._load_playa(PLAYA_REGION)["playas"]:
+    for pan in terrain.read_asset(PLAYA_REGION, "playa.json")["playas"]:
         pts = [Canvas(spec.crop, out_w, out_h, 96).at(x, y)
                for x, y, *_ in pan["coords"]]
         if len(pts) >= 3:
@@ -436,7 +436,7 @@ def test_the_stipple_grain_does_not_move_with_the_crop_scale():
         c = np.asarray(p["coords"], float)
         x, y = c[:, 0], c[:, 1]
         return 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
-    biggest = max(render._load_playa(PLAYA_REGION)["playas"], key=_area)
+    biggest = max(terrain.read_asset(PLAYA_REGION, "playa.json")["playas"], key=_area)
     bc = np.asarray(biggest["coords"], float)
     pan_x, pan_y = bc[:, 0].mean(), bc[:, 1].mean()
     w, s, e, n = cfg["bounds"]
@@ -450,7 +450,7 @@ def test_the_stipple_grain_does_not_move_with_the_crop_scale():
         from PIL import Image, ImageDraw
         m = Image.new("1", (out_w, out_h), 0)
         d = ImageDraw.Draw(m)
-        for pan in render._load_playa(PLAYA_REGION)["playas"]:
+        for pan in terrain.read_asset(PLAYA_REGION, "playa.json")["playas"]:
             p = [Canvas(spec.crop, out_w, out_h, 96).at(x, y)
                  for x, y, *_ in pan["coords"]]
             if len(p) >= 3:
@@ -500,7 +500,7 @@ def test_the_pan_edge_is_broken_not_continuous():
     from PIL import Image, ImageDraw
     spec = _playa_spec(dry_lakes=True)
     canvas = Canvas.of(spec, 150)
-    rings = water.parse_rings(render._load_playa(PLAYA_REGION), "playas", canvas)
+    rings = water.parse_rings(terrain.read_asset(PLAYA_REGION, "playa.json"), "playas", canvas)
     solid = Image.new("1", (canvas.width, canvas.height), 0)
     dashed = Image.new("1", (canvas.width, canvas.height), 0)
     ds, dd = ImageDraw.Draw(solid), ImageDraw.Draw(dashed)
@@ -556,7 +556,7 @@ def test_a_plate_without_playa_draws_nothing_and_does_not_crash():
     """rifle_aspen is mountains: bake_playa wrote no sidecar there, and turning the
     knob on must be a no-op rather than an error."""
     rd = "regions/rifle_aspen"
-    assert render._load_playa(rd) is None
+    assert terrain.read_asset(rd, "playa.json") is None
     cfg = _cfg(rd)
     w, s, e, n = cfg["bounds"]
     cx, cy = (w + e) / 2, (s + n) / 2
@@ -598,7 +598,7 @@ def test_the_studio_can_tell_which_plates_have_playa():
         on_disk = os.path.exists(os.path.join(region.dir, "playa.json"))
         assert m["has_playa"] is on_disk, f"{rid}: has_playa disagrees with the disk"
         # and the flag must agree with what the renderer would actually find
-        assert bool(render._load_playa(region.dir)) is on_disk, \
+        assert bool(terrain.read_asset(region.dir, "playa.json")) is on_disk, \
             f"{rid}: has_playa disagrees with _load_playa"
     assert any(m["has_playa"] for m in (r.meta() for r in found.values())), \
         "no plate has playa — this test would pass vacuously"

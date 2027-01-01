@@ -2,7 +2,7 @@
 """Bleed/trim (v1.12) -- the contract suite.
 
 - bleed_in 0 (the default; every pre-feature manifest) is the EXACT pre-feature
-  sheet: sheet_geometry returns the spec object itself, the trim box is the canvas;
+  sheet: Sheet.of keeps the spec object itself, the trim box is the canvas;
 - the canvas is trim + 2*bleed; the zoom cap is judged on the TRIM mapping
   (ground-per-pixel is bleed-invariant, so toggling bleed can't flip a crop across
   the cap); the MP ceiling is judged on the CANVAS (that is what gets allocated);
@@ -19,6 +19,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from app import render, route, serialize
+from app.canvas import Sheet
 from app.spec import CompositionSpec, SpecError, OffDemError, BLEED_MAX_IN
 from conftest import synthetic_region
 # _cfg/_spec: local copies of the shared spec helpers (formerly in test_profile_rev)
@@ -86,20 +87,22 @@ def test_manifest_emits_bleed_and_round_trips():
     assert serialize.spec_from_json(serialize.spec_to_json(_spec())).bleed_in == 0.0
 
 
-# ---- Task B3: the sheet_geometry seam ----
+# ---- Task B3: the Sheet seam ----
 
-def test_sheet_geometry_identity_at_zero():
+def test_sheet_identity_at_zero():
     """The no-op proof: at bleed 0 the paint-spec IS the spec (same object -- no
     copy, no drift surface) and the trim box IS the canvas."""
     s = _spec()
-    paint, trim = render.sheet_geometry(s, 96)
+    sheet = Sheet.of(s, 96)
+    paint, trim = sheet.paint, sheet.trim
     assert paint is s
     assert trim == (0, 0, *s.pixel_size(96))
 
 
-def test_sheet_geometry_grows_crop_by_the_bleed_ground_band():
+def test_sheet_grows_crop_by_the_bleed_ground_band():
     s = _spec(print_w_in=9, print_h_in=12, bleed_in=0.125)
-    paint, trim = render.sheet_geometry(s, 300)
+    sheet = Sheet.of(s, 300)
+    paint, trim = sheet.paint, sheet.trim
     gpi = (s.crop[2] - s.crop[0]) / s.print_w_in
     b = 0.125 * gpi
     assert paint.crop == pytest.approx((s.crop[0] - b, s.crop[1] - b,

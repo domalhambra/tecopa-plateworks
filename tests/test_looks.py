@@ -7,7 +7,7 @@ depth blend rather than double-applying it."""
 import numpy as np
 import pytest
 
-from app import looks, relief, render
+from app import looks, relief
 from app.relief import registered_relief_passes, shaded_relief
 from app.spec import CompositionSpec, STYLE_BOUNDS, SpecError
 
@@ -59,7 +59,7 @@ def _render(elev, **kw):
 def test_looks_registers_the_shipped_passes():
     assert registered_relief_passes("light") == ["soft-light"]
     assert registered_relief_passes("finish") == ["haze"]
-    assert set(render.RELIEF_EXTRAS) == {"soft_light", "haze"}
+    assert set(relief.RELIEF_EXTRAS) == {"soft_light", "haze"}
 
 
 def test_zero_knobs_are_byte_identical_to_an_empty_registry(terrain):

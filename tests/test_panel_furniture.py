@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from app import fonts, furniture, markers, panels, photopaint, placenames, render
-from app.canvas import Box, Canvas
+from app.canvas import Box, Canvas, Sheet
 from app.spec import CompositionSpec
 
 
@@ -210,7 +210,7 @@ def test_a_photo_box_stays_inside_the_panel_of_its_anchor(tmp_path):
 def _overlays(spec, dpi, **kw):
     w, h = spec.pixel_size(dpi)
     blank = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    out = render._paint_overlays(blank, spec, np.zeros((h, w)), w, h, dpi, **kw)
+    out = render.overlays(blank, Sheet.of(spec, dpi), np.zeros((h, w)), **kw)
     return np.any(np.asarray(out) != 128, axis=2)
 
 
@@ -224,7 +224,7 @@ def test_a_set_sizes_its_furniture_as_one_panel_does():
 def test_nothing_is_painted_in_a_gap_strip():
     spec = _set(3, 2.0)
     dpi = 40
-    painted = _overlays(spec, dpi, watermark=True)
+    painted = _overlays(spec, dpi, watermark="PROOF")
     for x0, y0, x1, y1 in panels.gap_rects_px(spec, dpi):
         assert not painted[y0:y1, x0:x1].any()
 
@@ -271,9 +271,9 @@ def test_each_panel_mark_is_a_label_keepout():
 def test_the_watermark_word_is_drawn_on_each_panel():
     spec = _set(2, 2.0, "tall", keyline=False, compass=False, title_text="")
     dpi = 40
-    proof = _overlays(spec, dpi, watermark=True)
-    preview = _overlays(spec, dpi, watermark=True, watermark_text="PREVIEW")
-    assert np.array_equal(proof, _overlays(spec, dpi, watermark=True, watermark_text="PROOF"))
+    proof = _overlays(spec, dpi, watermark="PROOF")
+    preview = _overlays(spec, dpi, watermark="PREVIEW")
+    assert np.array_equal(proof, _overlays(spec, dpi, watermark="PROOF"))
     for x0, y0, x1, y1 in panels.panel_rects_px(spec, dpi):
         top = slice(y0, y0 + (y1 - y0) // 2)
         assert proof[top, x0:x1].any() and preview[top, x0:x1].any()

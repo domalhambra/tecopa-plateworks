@@ -69,7 +69,7 @@ directly in `test_timelapse.py`. The "forever contract" cost is already amortize
 the same fixture discipline as every other deliverable: `manifest_animation_v1.json`
 is frozen alongside `manifest_v1.json`, the `animation` block is purely additive, and
 `MANIFEST_VERSION` stays 1 — every pre-film manifest is byte-for-byte unchanged. The
-render seams (`_paint_base` / `_paint_journey` / `_paint_overlays`) are the natural
+render seams (`render.base`, `route.draw`, `render.overlays`) are the natural
 layering of the paint pipeline, and they price a film at ~one full render plus N cheap
 route passes.
 

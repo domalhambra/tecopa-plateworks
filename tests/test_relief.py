@@ -227,9 +227,9 @@ def test_concurrent_relief_passes_do_not_move_a_pixel(monkeypatch):
 
 def _padded_px(w_in, h_in, dpi=300):
     """The pixels of the window the relief works on: the sheet plus its margin."""
-    from app import render
+    from app import terrain
     w, h = round(w_in * dpi), round(h_in * dpi)
-    return (w + 2 * round(w * render.MARGIN_FRAC)) * (h + 2 * round(h * render.MARGIN_FRAC))
+    return (w + 2 * round(w * terrain.MARGIN_FRAC)) * (h + 2 * round(h * terrain.MARGIN_FRAC))
 
 def test_a_large_sheet_runs_two_relief_passes_at_once(monkeypatch):
     # After the memory trim the four passes at once are the peak of a final, so a
@@ -408,7 +408,7 @@ def test_in_place_is_refused_where_it_would_change_the_product():
     assert not relief._in_place_ok(np.ones((1, 1, 3), "float32"), light)   # would grow
 
 def test_a_deferred_land_cover_is_read_once_and_blends_the_same():
-    # render._paint_terrain hands the land cover over as a function, so the two
+    # terrain.paint hands the land cover over as a function, so the two
     # planes live only inside the blend. The function is called exactly once, and
     # the sheet is the one the planes themselves give.
     elev = synthetic_terrain()
@@ -423,7 +423,7 @@ def test_a_deferred_land_cover_is_read_once_and_blends_the_same():
     assert np.array_equal(eager, shaded_relief(elev, **_everything_on(biome=deferred)))
     assert calls == [1]
     # no land cover is None, from the caller or from the function (a plate with no
-    # landcover.tif: render._biome_layers returns None)
+    # landcover.tif: terrain.biome_layers returns None)
     plain = shaded_relief(elev, **_everything_on())
     assert not np.array_equal(plain, eager)
     assert np.array_equal(plain, shaded_relief(elev, **_everything_on(biome=None)))

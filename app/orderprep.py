@@ -657,18 +657,17 @@ def _in_crop(spot, crop) -> bool:
     return crop[0] <= spot["x"] <= crop[2] and crop[1] <= spot["y"] <= crop[3]
 
 
-def _lay_out(order, state, photos, open_frame, box_in, side, plate, cfg, crop=None):
+def _lay_out(order, state, photos, open_frame, box_in, side, crop=None):
     """Open ground for every placed photo whose spot is on the sheet, or the band, on
     the open `crop` (see _photo_spec). Returns (layout, {photo index: (dx_in, dy_in)},
     [(photo index, warning)]). A box Dom set in the studio (a photo's bounded box, here)
     is fixed: the layout keeps it as it is, and _fixed_warnings says what it lies over."""
-    from app import photolayout, render
-    from app import photopaint, placenames
+    from app import panels, photolayout, photopaint, placenames, render
     spec = _photo_spec(order, state, open_frame, "open", box_in, side, crop)
     todo = [i for i, p in enumerate(photos) if _placed(p) and _in_crop(p["spot"], spec.crop)]
     if not todo:
         return "open", {}, []
-    occ = render.occupancy(spec, plate, PHOTO_LAYOUT_DPI, cfg=cfg)
+    occ = render.occupancy(spec, PHOTO_LAYOUT_DPI)
     bleed = float(spec.bleed_in)          # the canvas is the sheet grown by the bleed
     spots = []
     for i in todo:
@@ -684,9 +683,9 @@ def _lay_out(order, state, photos, open_frame, box_in, side, plate, cfg, crop=No
                  if fixed and len(todo) <= photolayout.OPEN_MAX else [])
         return got["layout"], {}, warns
     names = [photos[i]["file"] for i in todo]
-    seams = (render.panel_geo.seam_bands_px(spec, occ.dpi,
+    seams = (panels.seam_bands_px(spec, occ.dpi,
                                             round(placenames.EDGE_IN * occ.dpi))
-             if render.panel_geo.is_set(spec) else [])
+             if panels.is_set(spec) else [])
     warns = [(todo[k], w) for k, w in
              _fixed_warnings(spots, got["boxes"], fixed, names, box_in, occ, frame,
                              seams=seams)]
@@ -813,7 +812,7 @@ def place_photos(order, state: dict, log=print, tools=None, recheck_holes=True,
     crop = tuple(float(v) for v in crop)
     try:
         layout, boxes, fixed_warns = _lay_out(order, state, photos, open_frame, box_in,
-                                              side, plate, cfg, crop)
+                                              side, crop)
     except (SpecError, OrderError, OSError, ValueError, KeyError) as ex:
         layout, boxes, fixed_warns = "band", {}, []
         warnings.append(PHOTO_LAYOUT_FAILED.format(why=str(ex)[:200]))

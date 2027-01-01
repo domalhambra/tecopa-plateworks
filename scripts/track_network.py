@@ -98,7 +98,7 @@ SEASONS = {                   # kind -> (first day-of-year, last), spec §3 date
 # kind -> marker glyph (spec §3). Total over the kinds `destination_pool` can
 # produce -- it emits exactly summit/gap from labels.json and lake from
 # hydro.json -- plus a story's drive, and every value is a glyph
-# `render._draw_glyph` already knows.
+# `app/markers.py` already knows.
 # The farm's positional icon cycle is fine for invented density hotspots but
 # libellous next to a real name: it put a tent on "Road Lake" and a camera on a
 # summit. KIND_ICONS is the fix; the `.get` fallback keeps a future kind from

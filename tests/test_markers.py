@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image
 from app.spec import CompositionSpec
 from app import furniture, markers, photopaint, render
-from app.canvas import Canvas
+from app.canvas import Canvas, Sheet
 
 def _spec(hotspots, **kw):
     return CompositionSpec(
@@ -175,7 +175,7 @@ def test_old_hotspots_without_box_render_as_before(tmp_path):
         spec = _spec(hs, photo_box_in=2.0, photo_frame_style=style, title_text="",
                      compass=False, keyline=False)
         img = _photos(_blank(w, h), spec, w, h, 60)
-        ov = render._paint_overlays(_blank(w, h), spec, np.zeros((h, w)), w, h, 60)
+        ov = render.overlays(_blank(w, h), Sheet.of(spec, 60), np.zeros((h, w)))
         assert hashlib.sha256(np.asarray(img).tobytes()).hexdigest() == photos_hash, style
         assert hashlib.sha256(np.asarray(ov).tobytes()).hexdigest() == overlays_hash, style
 
