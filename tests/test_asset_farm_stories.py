@@ -23,7 +23,7 @@ from app.ingest import Track
 from app.orderspec import ORDER_LOOK
 from app.regions import Region
 from app import render
-from app.render import TRACK_INK
+from app.route import TRACK_INK
 import scripts.render_asset_farm as farm
 from scripts import story_config
 from scripts.story_config import StoryError

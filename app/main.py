@@ -12,16 +12,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from app.geo import (crs_to_overview_px, crop_px_to_crs_window,
                      overview_px_to_crs, starter_crop)
-from app.ingest import load_tracks, scan_waypoints, Track
+from app.ingest import load_tracks, scan_waypoints
 from app.density import hotspots
 from app.marks import is_mark, is_same_waypoint, within
-from app.spec import (CompositionSpec, SpecError, FINAL_DPI, EDITION_MAX,
-                      TITLE_MAX_CHARS, year_span)
+from app.spec import (CompositionSpec, SpecError, FINAL_DPI, year_span)
 # the cartouche's data-credit line; an order's default spec (app/orderspec.py) takes it
 # from the same module, which never imports this one
 from app.credit import CREDIT_DATASETS, credit_line  # noqa: F401
 from app import session, render, regions, blobs, jobs, logconfig, provenance, wallpaper, timelapse, solar
-from app import basecache, debug, icc
+from app import basecache, debug, icc, reopen
 from app import panels as panel_geo
 from app import ingest, regionbuild
 from app import order as order_mod, orderspec, orderstudio
@@ -1005,7 +1004,6 @@ async def move_marker(session_id: str = Form(...), i: int = Form(...),
     if not (0 <= i < len(spots)):
         raise HTTPException(422, "marker index out of range")
     _order_photo_locked(st, i)
-    import math
     if not (math.isfinite(px) and math.isfinite(py)):
         # pydantic parses "nan"/"inf" floats; min/max would propagate NaN into the
         # stored x/y and poison the session permanently (red-team) -- reject instead.
@@ -1410,7 +1408,6 @@ def _timelapse_target(spec, region, wallpaper_preset, dpi):
         return tspec, tspec.final_dpi()
     if spec.output_kind == "wallpaper":
         return spec, spec.final_dpi()                    # a wallpaper film uses its ppi
-    import math
     d = dpi if (dpi and math.isfinite(dpi) and dpi > 0) else TIMELAPSE_DEFAULT_DPI
     if not (0 < d <= FINAL_DPI):
         raise HTTPException(422, f"dpi must be between 1 and {FINAL_DPI}")
@@ -1421,7 +1418,6 @@ def _animation_from_manifest_or_422(anim, spec):
     clamp each value to its bound, fall back to the spec's own dpi if the stored dpi is
     unusable. The frame ceiling is enforced separately. A legit film's values are all
     in-bounds, so they are reproduced verbatim -> the reprint is byte-identical."""
-    import math
     def _int(v, d):
         try:
             return int(v)
@@ -1539,293 +1535,50 @@ async def job_result(jid: str):
 
 
 # ---- self-describing posters: reprint from the file alone (no session, no DB) ----
-# A Tecopa Plateworks PNG carries its own spec (see provenance.py). These two endpoints read
-# it back: /inspect returns the manifest, /reprint re-renders at print resolution.
-REPRINT_MAX_BYTES = 96 * 1024 * 1024   # a 300-dpi PNG is tens of MB; cap the upload
-
-async def _read_capped(file: UploadFile) -> bytes:
-    data = await file.read()
-    if len(data) > REPRINT_MAX_BYTES:
-        raise HTTPException(422, "File exceeds the size limit")
-    return data
-
-def _manifest_or_422(data: bytes) -> dict:
-    m = provenance.extract(data)
-    if m is None:
-        raise HTTPException(422, "This file carries no Tecopa Plateworks manifest — it can't be reprinted. "
-                                 "Only PNG finals exported with reprint data embedded are self-describing.")
-    return m
-
-def _file_pack_version(manifest) -> str | None:
-    """The manifest's region_pack.pack_version, but only when it can NAME a real plate:
-    a 12-lowercase-hex string, the one shape the documented derivation ever produces.
-    Anything else -- a non-string, an empty string, a crafted megabyte blob -- is
-    treated as no pack at all: it can never match a plate, echoing it would reflect
-    unbounded untrusted bytes into error bodies and the inspect report, and a falsy
-    value would otherwise split the truthy verify gate from inspect's verdict."""
-    rp = (manifest or {}).get("region_pack")
-    pv = rp.get("pack_version") if isinstance(rp, dict) else None
-    if isinstance(pv, str) and len(pv) == 12 and all(c in "0123456789abcdef" for c in pv):
-        return pv
-    return None
-
-def _manifest_region_or_422(spec, verb: str, manifest=None, allow_plate_mismatch=False):
-    """The built region a manifest names, or a 422: a poster whose region isn't built on
-    THIS server can't be reprinted/continued here. `verb` ("reprinted"/"continued") fills
-    the message. When the manifest carries a region_pack block AND this server's plate
-    is hash-manifested, the plate is checked against this server's own
-    (region_pack_block, with the FILE's labels toggle so both sides hash the same asset
-    set): a rebuilt plate reprints the poster *differently*. The mismatch is surfaced --
-    the operator needs to know the terrain moved -- but it is a WARNING with an explicit
-    override, not a refusal: with the forever-contract retired the goal is "reprint it
-    for the customer easily", and USGS re-flying 3DEP should not block a reorder. Pass
-    allow_plate_mismatch=True to proceed on the current plate. A manifest without the
-    block skips the check, and so does a server plate without sources.json (a hand-built
-    plate stays printable). Availability and plate identity are per-server capability
-    checks, so they live here rather than in provenance.spec_from_manifest (which only
-    hardens the untrusted spec itself)."""
-    file_pv = _file_pack_version(manifest)
-    region = REGIONS.get(spec.region_id)
-    if region is None:
-        painted = f" It was painted on plate {file_pv}." if file_pv else ""
-        raise HTTPException(422, f"Region {spec.region_id!r} isn't built on this server, "
-                                 f"so this poster can't be {verb} here.{painted}")
-    _ready_or_503(region)     # geometry first: the pack override below must not bypass it
-    if file_pv:
-        server = provenance.region_pack_for(region.dir, spec)
-        if server is not None and server["pack_version"] != file_pv:
-            if allow_plate_mismatch:
-                log.warning("event=plate.mismatch.overridden region=%s file=%s server=%s",
-                            spec.region_id, file_pv, server["pack_version"])
-            else:
-                # "reprinted" -> "reprint", "continued" -> "continue" (rstrip would eat
-                # continue's own trailing e); an unknown future verb reads as-is.
-                base = {"reprinted": "reprint", "continued": "continue"}.get(verb, verb)
-                raise HTTPException(
-                    422, f"this poster was painted on the {spec.region_id} plate {file_pv}; "
-                         f"this server has {server['pack_version']}. The terrain has "
-                         f"changed, so the {base} will not match the original exactly. "
-                         f"Resubmit with allow_plate_mismatch=true to {base} it on the "
-                         f"current plate, or install the original plate for an exact one.")
-    return region
-
-# ---- inspect reads an untrusted manifest and builds no spec (invariant 8) ----
-# So nothing has checked the fields it reports. Each one is typed here: a value of the
-# wrong type, NaN, Infinity, a long string or a deep list reads as that field's
-# fallback. The reply is then small, it is JSON, and one bad value changes one key.
-INSPECT_ENGINE_MAX_CHARS = 64        # the longest engine name so far has 17
-INSPECT_REGION_ID_MAX_CHARS = 255    # a region id is a folder name
-INSPECT_VERSION_MAX = 999_999
-INSPECT_SIZE_MAX_IN = 1e6
-INSPECT_MAX_DEPTH = 8                # a source, an ancestor, a pacing block: flat records
-
-
-def _int_in(v, lo, hi):
-    """v, when it is an int from lo to hi. A bool and a float are not ints. Else None."""
-    return v if type(v) is int and lo <= v <= hi else None
-
-
-def _size_in(v) -> bool:
-    """True for a finite number that can be a length in inches. The compare is False
-    for NaN and for Infinity, and it cannot overflow on an int of 4,000 digits."""
-    return type(v) in (int, float) and -INSPECT_SIZE_MAX_IN <= v <= INSPECT_SIZE_MAX_IN
-
-
-def _text(v, max_chars):
-    """v, when it is a string of at most max_chars that UTF-8 can carry. Else None.
-    JSON text can hold half of a surrogate pair ("\\ud800"); a reply cannot send it."""
-    if type(v) is not str or len(v) > max_chars:
-        return None
-    try:
-        v.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    return v
-
-
-def _plain_json(v, depth=INSPECT_MAX_DEPTH) -> bool:
-    """True when v is JSON a client can take as given: text UTF-8 can carry, finite
-    numbers, and lists and dicts at most `depth` deep. The depth limit is also the
-    recursion limit."""
-    if type(v) is float:
-        return math.isfinite(v)
-    if type(v) is str:
-        return _text(v, len(v)) is not None
-    if v is None or type(v) in (int, bool):
-        return True
-    if depth <= 0 or type(v) not in (list, dict):
-        return False
-    if type(v) is dict:
-        return all(_plain_json(k, 0) and _plain_json(x, depth - 1) for k, x in v.items())
-    return all(_plain_json(x, depth - 1) for x in v)
-
-
-def _manifest_spec(manifest) -> dict:
-    """The manifest's spec block, or {} when it is not a dict."""
-    spec_d = manifest.get("spec")
-    return spec_d if isinstance(spec_d, dict) else {}
-
-
-def _inspect_fields(manifest: dict) -> dict:
-    """The fields /api/reprint/inspect reports from the file alone, each one typed.
-    A well-formed manifest reads as it always did. Pure: no region, no disk."""
-    spec_d = _manifest_spec(manifest)
-    # spec.region_id goes first, as in /api/reprint: see reprint_inspect
-    region_id = spec_d.get("region_id") or manifest.get("region_id")
-    w, h = spec_d.get("print_w_in"), spec_d.get("print_h_in")
-    # a set: the count, the gap, and which panel this file is. The count comes from the
-    # spec, as it does in a reprint. The file's own `panel` key must agree with it.
-    panels = _int_in(spec_d.get("panels"), 2, 3) or 1
-    gap = spec_d.get("panel_gap_in")
-    gap = float(gap) if panels > 1 and _size_in(gap) and gap in panel_geo.GAPS_IN else 0.0
-    panel = manifest.get("panel")
-    if panels > 1 and isinstance(panel, dict) and _int_in(panel.get("of"), panels, panels):
-        index = _int_in(panel.get("index"), 1, panels)
-        panel = {"index": index, "of": panels} if index else None
-    else:
-        panel = None
-    title = spec_d.get("title_text")          # a long one is cut where a spec stops it
-    title = _text(title[:TITLE_MAX_CHARS], TITLE_MAX_CHARS) if type(title) is str else None
-    tracks, spots = spec_d.get("tracks"), spec_d.get("hotspots")
-    sources, lineage = manifest.get("sources"), manifest.get("lineage")
-    animation = manifest.get("animation")
-    return {
-        "manifest_version": _int_in(manifest.get("manifest_version"), 0, INSPECT_VERSION_MAX),
-        "engine": _text(manifest.get("engine"), INSPECT_ENGINE_MAX_CHARS),
-        "region_id": _text(region_id, INSPECT_REGION_ID_MAX_CHARS),
-        "sources": sources if type(sources) is list and _plain_json(sources) else [],
-        "print_size_in": [w, h] if _size_in(w) and _size_in(h) else [None, None],
-        "panels": panels,
-        "panel_gap_in": gap,
-        "panel": panel,
-        "title": title or "",
-        "tracks": len(tracks) if type(tracks) is list else 0,
-        "hotspots": len(spots) if type(spots) is list else 0,
-        "edition": _int_in(manifest.get("edition", spec_d.get("edition")), 1, EDITION_MAX) or 1,
-        "lineage": lineage if type(lineage) is list and _plain_json(lineage) else [],
-        "animation": animation if type(animation) is dict and _plain_json(animation) else None,
-    }
-
-
-def _inspect_response(reply: dict) -> JSONResponse:
-    """The inspect reply, encoded here and only here. JSONResponse encodes in its
-    constructor and refuses NaN and Infinity, so a reply that cannot be JSON fails at
-    this line and not after the route returns. That reply loses its three free-form
-    parts; the typed fields that stay always encode. So the route has no 500."""
-    try:
-        return JSONResponse(reply)
-    except (ValueError, TypeError, RecursionError, OverflowError):
-        log.warning("event=inspect.unencodable")
-        return JSONResponse({**reply, "sources": [], "lineage": [], "animation": None})
+def _reopen_http(exc: Exception) -> HTTPException:
+    if isinstance(exc, reopen.PlateNotReadyError):
+        log.warning("event=plate.not_ready region=%s report=%s", exc.region.id, exc.report)
+        return HTTPException(503, _not_ready_detail(exc.report))
+    return HTTPException(422, str(exc))
 
 
 @app.post("/api/reprint/inspect")
 async def reprint_inspect(file: UploadFile = File(...)):
-    """Read a poster's provenance without rendering: which region, the source-file
-    hashes, and a spec summary. Pure read of the embedded manifest -- never decodes the
-    image, so it's cheap and safe on any uploaded PNG. It builds no spec, so
-    _inspect_fields types each field it reports: a crafted file gets a reply, not a 500."""
-    manifest = _manifest_or_422(await _read_capped(file))
-    spec_d = _manifest_spec(manifest)
-    fields = _inspect_fields(manifest)
-    # resolve the region the way /api/reprint does: spec.region_id is what
-    # spec_from_manifest renders against; the top-level duplicate is a cheap-inspection
-    # convenience a crafted file can diverge -- the verdict must follow the verb.
-    region_id = fields["region_id"]
-    # plate verdict, straight off the manifest + the server's own block -- no spec is
-    # built (inspect stays a pure, cheap read). Mirrors _manifest_region_or_422's
-    # decision, as a report instead of a refusal: same pack_version predicate
-    # (_file_pack_version), same region resolution, same labels toggle on both sides.
-    file_pv = _file_pack_version(manifest)
-    region = REGIONS.get(region_id)
-    server_pv = None
-    if region is None:
-        plate = "region_missing"
-    else:
-        server = provenance.region_pack_block(
-            region.dir, labels=bool(spec_d.get("labels", False)),
-            biome=bool(spec_d.get("biome", False)),
-            dry_lakes=bool(spec_d.get("dry_lakes", False)))
-        server_pv = server["pack_version"] if server else None
-        if file_pv is None or server_pv is None:
-            plate = "unverifiable"                # pre-pack file, or a hand-built plate
-        else:
-            plate = "verified" if file_pv == server_pv else "mismatch"
-    return _inspect_response({
-        "manifest_version": fields["manifest_version"],
-        "engine": fields["engine"],
-        "region_id": region_id,
-        "region_available": region is not None,
-        "sources": fields["sources"],
-        "print_size_in": fields["print_size_in"],
-        # a set: how many panels, the gap, and which panel this file is (None for
-        # a single sheet, and for a panel key that does not agree with the spec).
-        "panels": fields["panels"],
-        "panel_gap_in": fields["panel_gap_in"],
-        "panel": fields["panel"],
-        "title": fields["title"],
-        "tracks": fields["tracks"],
-        "hotspots": fields["hotspots"],
-        # living editions: what edition this file is, and its ancestor chain.
-        "edition": fields["edition"],
-        "lineage": fields["lineage"],
-        # time-lapse: the pacing block if this file is a film (None for a still).
-        "animation": fields["animation"],
-        # plate identity: can THIS server reproduce these exact pixels?
-        "plate": plate,
-        "plate_file": file_pv,
-        "plate_server": server_pv,
-    })
+    """Read a poster's provenance without rendering (builds no spec)."""
+    try:
+        manifest = reopen.extract_manifest(await file.read())
+    except SpecError as e:
+        raise HTTPException(422, str(e))
+    body = reopen.encode_inspect(reopen.inspect_manifest(manifest, REGIONS))
+    return Response(content=body, media_type="application/json")
 
 @app.post("/api/reprint")
 async def reprint(file: UploadFile = File(...), format: str = Form("png"),
                   allow_plate_mismatch: bool = Form(False),
                   embed_spec: bool = Form(True)):
-    """Re-render a Tecopa Plateworks PNG at print resolution from the file alone. Stateless:
-    the spec rides the file, so no session or DB row is needed -- a printed poster is
-    reproducible forever, photos included (they ride the manifest as embedded bytes).
-    The embedded spec is UNTRUSTED input: it passes through provenance.spec_from_manifest
-    (the single untrusted-manifest door -- parse, drop non-embedded photos, bound the
-    geometry, validate aspect / the 120 MP ceiling / the zoom cap) before any pixels are
-    made, so a crafted file can neither read server files nor request a gigapixel."""
+    """Re-render a Tecopa Plateworks PNG at print resolution from the file alone."""
     fmt = _require_format(format)      # cheap membership check BEFORE reading the file
-    data = await _read_capped(file)
-    manifest = _manifest_or_422(data)
+    data = await file.read()
     try:
-        spec = provenance.spec_from_manifest(manifest)   # the one untrusted-manifest door
-    except SpecError as e:
-        raise HTTPException(422, str(e))
-    _require_format(fmt, spec)                       # a wallpaper reprints as PNG only
-    # plate verification runs HERE, before the animated/still branch: a mismatched
-    # film must refuse up front, never enqueue a render against the wrong terrain.
-    region = _manifest_region_or_422(spec, "reprinted", manifest,
-                                     allow_plate_mismatch=allow_plate_mismatch)
-    # an animated file re-renders the FILM (the file promises "the file is the artwork",
-    # so honor it for films too). A film render is slow -> through the queue, returning a
-    # job like the other async paths, not a synchronous stream. Stills keep today's
-    # synchronous contract below.
+        manifest, spec = reopen.load_spec(data)
+        _require_format(fmt, spec)
+        region = reopen.resolve_plate(spec, "reprint", manifest, REGIONS,
+                                      allow_plate_mismatch=allow_plate_mismatch)
+    except (SpecError, reopen.PlateNotReadyError) as e:
+        raise _reopen_http(e)
+    pack = provenance.region_pack_for(region.dir, spec)
     anim = manifest.get("animation")
     if isinstance(anim, dict):
-        # no route makes a film of a set, so a file with both was crafted: refuse it
         _refuse_set(spec, "film")
-        # a reprint reproduces the ARCHIVAL artifact, so a film reprints as APNG only:
-        # webp/mp4 share twins come from a live session (/api/timelapse/submit) and
-        # already 422 at _require_format above (they are not FINAL_FORMATS); pdf is
-        # refused here.
         if fmt != "png":
             raise HTTPException(422, "a time-lapse is PNG-only")
         pacing, tl_dpi, tl_default = _animation_from_manifest_or_422(anim, spec)
         frames = _animation_ceiling_or_422(spec, tl_dpi, pacing["max_frames"])
-        # the name comes from the REPRINTED spec -- its edition, its years (no clock)
         key = (f"reprint/{hashlib.sha256(data).hexdigest()[:16]}/"
                f"{download_name(spec, '_film', 'png')}")
         jid = QUEUE.submit(_render_timelapse_to_blob, spec, region.dir, key, tl_dpi,
                            pacing, manifest.get("sources", []), embed_spec,
-                           manifest.get("lineage", []),
-                           provenance.region_pack_for(region.dir, spec),
-                           # the film's own encoding flag: a pre-v1.11 file carries
-                           # none -> the legacy branch -> byte-identical reprint.
-                           default_image=tl_default)
+                           manifest.get("lineage", []), pack, default_image=tl_default)
         log.info("event=reprint.timelapse region=%s frames=%d dpi=%.0f",
                  spec.region_id, frames, tl_dpi)
         return JSONResponse({"job": jid, "frames": frames})
@@ -1836,273 +1589,29 @@ async def reprint(file: UploadFile = File(...), format: str = Form("png"),
     except SpecError as e:
         raise HTTPException(422, str(e))
     except Exception:
-        # untrusted input: any other render failure (a malformed hotspot, a degenerate
-        # geometry the validator doesn't cover) is the FILE's fault, not a server bug --
-        # a clean 422, never a 500. Logged so a genuine regression is still visible.
         log.exception("event=reprint.render_error region=%s", spec.region_id)
         raise HTTPException(422, "This poster's embedded recipe couldn't be rendered.")
-    # the reprint is itself self-describing (re-embed), unless the client opts out. A
-    # reprint is a re-render, NOT a new edition: the spec's own edition and the
-    # manifest's own lineage are re-embedded verbatim (never incremented here). The
-    # region_pack is re-stamped from the CURRENT server's plate -- these pixels came
-    # from THIS plate, and a pre-pack poster is truthfully upgraded on reprint.
-    # A file that is one panel of a set carries the set's whole spec, so the render
-    # above is the whole sheet: it is cut and zipped again, one file for each panel.
     out = _encode_delivery(img, spec, fmt,
                            _final_manifest(spec, manifest.get("sources", []), embed_spec,
-                                           manifest.get("lineage", []),
-                                           region_pack=provenance.region_pack_for(region.dir, spec)),
+                                           manifest.get("lineage", []), region_pack=pack),
                            spec.final_dpi())
     log.info("event=reprint region=%s fmt=%s embed=%s ms=%d",
              spec.region_id, fmt, embed_spec, int((time.time() - t0) * 1000))
-    # named from the REPRINTED spec: its edition and years, not the server's clock
-    # (there is no clock) -- the copy self-documents exactly like the original did.
     return StreamingResponse(io.BytesIO(out), media_type=_delivery_media(spec, fmt),
                              headers={"Content-Disposition":
                                       f'attachment; filename="{_delivery_name(spec, fmt)}"'})
 
 
 # ---- living editions: the poster is the save file (POST /api/continue) ----
-# Resurrect a live session from a poster's embedded manifest, so last year's PNG + this
-# year's GPX renders the next edition. This is /api/reprint's generative twin: reprint
-# reproduces the same picture; continue re-opens the composition to edit and carry
-# forward. The manifest is UNTRUSTED input, so it reuses reprint's whole posture --
-# capped read, photo-path sanitization, geometry bound, and a full validate.
-
-def _finite_num(v) -> bool:
-    """True for a real, finite number (not a bool, not NaN/inf) -- the guard for an
-    untrusted hotspot coordinate before it reaches coordinate math."""
-    import math
-    if not isinstance(v, (int, float)) or isinstance(v, bool):
-        return False
-    try:
-        return math.isfinite(v)
-    except OverflowError:      # an integer too large for a float is not a coordinate
-        return False
-
-def _crop_to_overview_px(geo, crop):
-    """A CRS crop window -> an ordered overview-px rect (x0,y0,x1,y1), the same
-    convention starter_crop returns (image y flips: max_y is the top edge)."""
-    px0, py0 = crs_to_overview_px(geo, crop[0], crop[3])   # top-left  (min_x, max_y)
-    px1, py1 = crs_to_overview_px(geo, crop[2], crop[1])   # bot-right (max_x, min_y)
-    return [min(px0, px1), min(py0, py1), max(px0, px1), max(py0, py1)]
-
-def _match_wallpaper_preset(spec):
-    """The preset id whose native pixels + density match a wallpaper spec, or None (a
-    custom device we can't offer as a preset). px = round(print_in * screen_ppi)."""
-    if spec.output_kind != "wallpaper" or spec.screen_ppi <= 0:
-        return None
-    pw = round(spec.print_w_in * spec.screen_ppi)
-    ph = round(spec.print_h_in * spec.screen_ppi)
-    for p in wallpaper.PRESETS.values():
-        if p.px_w == pw and p.px_h == ph and abs(p.ppi - spec.screen_ppi) < 1.0:
-            return p.id
-    return None
-
-def _proof_form_for(spec):
-    """The /api/proof form fields that rebuild `spec`: the proof route's form -> spec
-    mapping, read backwards, so a client sends them unchanged with a crop and stamps
-    the same picture -- no client copies the mapping (the studio's prefill is its own
-    shape). session_id and the crop are the caller's. A value that would be null is
-    left out, so every value fits a form: sun_hour never rides (the file holds the
-    RESOLVED sun, which wins at re-proof), the two angles ride only in journey mode
-    (archival ignores them), and the device fields ride only on a wallpaper."""
-    r, g, b = (int(c) for c in spec.track_rgb)
-    # the spec came out of an uploaded file. validate() bounds the numbers and still
-    # lets a bool or a non-string title through, so each value is made a form scalar here
-    f = float
-    title = spec.title_text if isinstance(spec.title_text, str) else ""
-    form = {
-        "print_w": f(spec.print_w_in), "print_h": f(spec.print_h_in),
-        # "" would re-resolve to the region name in _build_spec (the prefill rule)
-        "title": title.strip() or "-",
-        "contours": bool(spec.contours), "compass": bool(spec.compass),
-        "biome": bool(spec.biome), "labels": bool(spec.labels),
-        "track_width_pt": f(spec.track_width_pt), "track_halo": f(spec.track_halo),
-        "track_color": f"#{r:02x}{g:02x}{b:02x}",
-        "marker_size_in": f(spec.marker_diameter_in), "marker_ring": f(spec.marker_ring),
-        "photo_style": spec.photo_frame_style,
-        "furniture_scale": f(spec.furniture_scale), "terrain_depth": f(spec.terrain_depth),
-        "shadow_strength": f(spec.shadow_strength),
-        "soft_light": f(spec.soft_light), "haze_strength": f(spec.haze_strength),
-        "water_depth": f(spec.water_depth), "dry_lakes": bool(spec.dry_lakes),
-        "light_mode": spec.light_mode, "golden_strength": f(spec.golden_strength),
-        "profile": bool(spec.profile), "profile_height_in": f(spec.profile_height_in),
-        "track_color_by": spec.track_color_by, "label_place": spec.label_place,
-        "track_weave": bool(spec.track_weave),
-        "output": spec.output_kind, "bleed": f(spec.bleed_in),
-        "panels": int(spec.panels), "panel_gap": f(spec.panel_gap_in),
-    }
-    if spec.light_mode == "journey":
-        for key, angle in (("sun_azimuth_deg", spec.sun_azimuth_deg),
-                           ("sun_altitude_deg", spec.sun_altitude_deg)):
-            if angle is not None:
-                form[key] = f(angle)
-    if spec.output_kind == "wallpaper":
-        # a device the table doesn't carry rides as the same custom device (px + ppi),
-        # exactly as the prefill's custom_device does
-        form["wallpaper_preset"] = _match_wallpaper_preset(spec) or "custom"
-        if form["wallpaper_preset"] == "custom":
-            form["custom_px_w"] = round(spec.print_w_in * spec.screen_ppi)
-            form["custom_px_h"] = round(spec.print_h_in * spec.screen_ppi)
-            form["custom_ppi"] = f(spec.screen_ppi)
-    return form
-
-def _hotspots_px(region, spots, order_dir=None):
-    """The studio's view of the session's hotspots: overview px and what the marker list
-    shows. In an order's session, an order photo's hotspot says so (`order_photo`): the
-    Order panel edits it, and the marker list and the map leave it alone."""
-    out = []
-    for s in spots:
-        h = {"px": crs_to_overview_px(region.geo, s["x"], s["y"]),
-             "weight": s.get("weight", 1), "label": s.get("label", ""),
-             "icon": s.get("icon", ""), "photo": bool(s.get("photo"))}
-        if order_dir and _is_order_photo(s, order_dir):
-            h["order_photo"] = True
-        out.append(h)
-    return out
-
-def _open_spec_session(spec, region, *, sources=(), edition=1, lineage=(), extra=None):
-    """Make a live session from `spec` on `region` and answer the /api/upload response shape
-    plus the prefill and proof_form that restore the wizard. /api/continue and the order
-    studio's Open both land here. `extra` is merged into the session data (the order's
-    folder rides there)."""
-    # rebuild live Track objects from the spec (tracks ride the spec, exactly the
-    # property reprint relies on). track_days is parallel to tracks; normalize its
-    # length rather than trust a crafted mismatch. Track ids only need uniqueness --
-    # density keys on day-or-index, not the id string.
-    import numpy as np
-    days = list(spec.track_days or [])
-    days = (days + [None] * len(spec.tracks))[:len(spec.tracks)]
-    tracks = [Track(track_id=f"edition-{i}", coords=np.asarray(c, dtype=float), day=d)
-              for i, (c, d) in enumerate(zip(spec.tracks, days))]
-    # mutable hotspot copies for the session; drop any crafted entry without finite
-    # x/y so it can't 500 the projection here or a later proof/final render.
-    spots = [dict(s) for s in spec.hotspots
-             if isinstance(s, dict) and _finite_num(s.get("x")) and _finite_num(s.get("y"))]
-
-    sid = session.create({"tracks": tracks, "hotspots": spots, "region_id": region.id,
-                          "sources": list(sources), "edition": edition,
-                          "lineage": list(lineage), **(extra or {})})
-
-    tpx = [[crs_to_overview_px(region.geo, x, y) for x, y in t.coords] for t in tracks]
-    hpx = _hotspots_px(region, spots)
-    r, g, b = (int(c) for c in spec.track_rgb)
-    output = spec.output_kind
-    matched = _match_wallpaper_preset(spec)
-    custom_device = None
-    if output == "wallpaper" and matched is None:
-        # a device the table doesn't carry continues as the SAME custom device: the
-        # prefill hands back its pixels + ppi so the wizard restores the Frame step's
-        # Custom fields. (This used to silently fall back to a print -- a custom
-        # wallpaper's edition lost its output kind on the way through /api/continue.)
-        matched = "custom"
-        custom_device = {"px": [round(spec.print_w_in * spec.screen_ppi),
-                                round(spec.print_h_in * spec.screen_ppi)],
-                         "ppi": spec.screen_ppi}
-    prefill = {
-        # a title-less poster carries title_text="" (the "-" choice at proof time). Send
-        # it back as "-" so the edition-2 proof stays title-less: an empty title would
-        # otherwise re-resolve to the region name in _build_spec and regrow a title block.
-        "title": spec.title_text or "-", "print_w_in": spec.print_w_in,
-        "print_h_in": spec.print_h_in, "output": output, "wallpaper_preset": matched,
-        "panels": spec.panels, "panel_gap_in": spec.panel_gap_in,
-        "custom_device": custom_device,
-        "contours": spec.contours, "compass": spec.compass, "biome": spec.biome,
-        "labels": spec.labels, "edition": edition, "lineage": lineage,
-        "style": {"width": spec.track_width_pt, "halo": spec.track_halo,
-                  "color": f"#{r:02x}{g:02x}{b:02x}", "marker": spec.marker_diameter_in,
-                  "ring": spec.marker_ring, "photoStyle": spec.photo_frame_style,
-                  "furniture": spec.furniture_scale, "terrain": spec.terrain_depth,
-                  "shadow": spec.shadow_strength,
-                  # Looks restore: a continued poster comes back with exactly the
-                  # light it was printed with -- a pre-feature file restores 0/0.
-                  "softLight": spec.soft_light, "haze": spec.haze_strength,
-                  # Water restore: a continued poster comes back with the water it
-                  # was printed with; a pre-feature file restores flat + no playa.
-                  "waterDepth": spec.water_depth, "dryLakes": spec.dry_lakes,
-                  # Journey Light restore: the resurrected file carries the RESOLVED sun
-                  # (not the timestamps), so the edition keeps its light via explicit
-                  # az/alt at re-proof; profile + coloring restore straight from the spec.
-                  "lightMode": spec.light_mode, "sunAzimuth": spec.sun_azimuth_deg,
-                  "sunAltitude": spec.sun_altitude_deg, "golden": spec.golden_strength,
-                  "profile": spec.profile, "profileHeight": spec.profile_height_in,
-                  # bleed restore: a continued print keeps its trim + bleed exactly
-                  # (print_w_in/print_h_in above are the TRIM size; bleed rides separately).
-                  "bleed": spec.bleed_in,
-                  "trackColorBy": spec.track_color_by,
-                  # smart label placement + chronological weave restore from the spec
-                  "labelPlace": spec.label_place, "trackWeave": spec.track_weave},
-    }
-    return {"session": sid, "region": region.id, "name": region.name,
-            "overview": f"/regions/{region.id}/overview.png",
-            "overview_size": region.cfg["overview_size"], "tracks": tpx,
-            # additive: journey day grouping (caption span). spec.track_days is
-            # attacker-controlled on this path (a crafted manifest can make it a
-            # non-list / None), so guard the iteration the way year_span does above --
-            # a bad shape becomes [], never a 500.
-            "track_days": list(spec.track_days) if isinstance(spec.track_days, (list, tuple)) else [],
-            "hotspots": hpx, "starter_crop": _crop_to_overview_px(region.geo, spec.crop),
-            "recovered": False, "skipped_duplicates": [],
-            "edition": edition, "files": [s.get("filename", "track.gpx") for s in sources],
-            # the echo: what the resurrected file holds, so the wizard can say
-            # "Edition 2 · Lassen · 2023–2024" back to the user. Same year_span the
-            # cartouche prints and the download name carries; "" when no track is dated.
-            "year_span": year_span(spec.track_days),
-            # rebuilt tracks carry no timestamps (the manifest never stores them), so live
-            # sun derivation is unavailable -- the prefill's resolved sun restores the light.
-            "journey_light": _journey_light_meta(tracks),
-            "final_dpi": FINAL_DPI,        # same client-truth contract as /api/upload
-            "prefill": prefill,
-            # additive: the same restore as exact /api/proof form fields, for a client
-            # that sends a proof without the studio's prefill -> form mapping
-            "proof_form": _proof_form_for(spec)}
-
 @app.post("/api/continue")
 async def continue_poster(file: UploadFile = File(...),
                           allow_plate_mismatch: bool = Form(False)):
-    """Open a Tecopa Plateworks PNG for its next edition. Reads the embedded spec, rebuilds a
-    live session (tracks, hotspots, style, title, crop, sources), bumps the edition and
-    extends the lineage chain, and returns the /api/upload response shape plus prefill
-    hints so the wizard lands with everything restored. The client then adds this year's
-    GPX (/api/upload), re-frames if needed, and renders -- one clean proof stamps the
-    new edition (invariant 1 holds: still one spec per accepted proof)."""
-    data = await _read_capped(file)
-    manifest = _manifest_or_422(data)
-    # same untrusted-manifest door as /api/reprint: parse, keep only size-bounded embedded
-    # photos (so last year's pinned photos ride forward from inside the file, with no
-    # uploads dir), bound the geometry, and validate -- one audited guard chain, so a new
-    # verb can't drift from reprint's hardening. Label + icon always survive.
+    """Open a Tecopa Plateworks PNG for its next edition."""
     try:
-        spec = provenance.spec_from_manifest(manifest)   # the one untrusted-manifest door
-    except SpecError as e:
-        raise HTTPException(422, str(e))
-    region = _manifest_region_or_422(spec, "continued", manifest,
-                                     allow_plate_mismatch=allow_plate_mismatch)
-
-    # edition + lineage from the UNTRUSTED manifest: parse defensively (a crafted file
-    # can carry a non-int edition or a non-list lineage) -> clamp, drop garbage, never
-    # 500. The top-level `edition` is the parent's number; the child is one past it,
-    # capped at the ceiling (a millennium of yearly editions never reaches it).
-    try:
-        parent_edition = int(manifest.get("edition", 1))
-    except (TypeError, ValueError):
-        parent_edition = 1
-    parent_edition = min(max(parent_edition, 1), EDITION_MAX)
-    raw_lineage = manifest.get("lineage", [])
-    lineage = [e for e in raw_lineage if isinstance(e, dict)] if isinstance(raw_lineage, list) else []
-    lineage = (lineage + [{"sha256": hashlib.sha256(data).hexdigest(),
-                           "edition": parent_edition}])[-provenance.LINEAGE_MAX:]
-    edition = min(parent_edition + 1, EDITION_MAX)
-    raw_sources = manifest.get("sources", [])
-    sources = [s for s in raw_sources if isinstance(s, dict)] if isinstance(raw_sources, list) else []
-
-    resp = _open_spec_session(spec, region, sources=sources, edition=edition,
-                             lineage=lineage)
-    sid = resp["session"]
-    log.info("event=continue session=%s region=%s edition=%d tracks=%d hotspots=%d",
-             sid, region.id, edition, len(resp["tracks"]), len(resp["hotspots"]))
-    return resp
+        return reopen.continue_poster(await file.read(), REGIONS,
+                                      allow_plate_mismatch=allow_plate_mismatch)
+    except (SpecError, reopen.PlateNotReadyError) as e:
+        raise _reopen_http(e)
 
 # The order studio: Open an order's plate and spec in the studio, Save to order, Approve.
 # The session holds the proofed spec under "spec" (/api/proof stamps it) and the order's
@@ -2149,13 +1658,15 @@ async def order_open(folder: str = Form(...)):
     REGIONS[plate_id] = region
     # order_view: the spec the photo panel measures on until a proof is stamped;
     # order_photo: the photo fields every studio proof of this order paints (_build_spec)
-    resp = _open_spec_session(spec, region, extra={
+    resp = reopen.open_spec_session(spec, region, extra={
         "order_dir": real, "order_view": spec,
         "order_photo": orderstudio._photo_fields(spec)})
     if not _under(region.dir, REGIONS_ROOT):
         # the static /regions mount serves REGIONS_ROOT only; a built plate lives in the order
         resp["overview"] = f"/api/order/plate/{plate_id}/overview.png"
-    resp["hotspots"] = _hotspots_px(region, session.get(resp["session"])["hotspots"], real)
+    resp["hotspots"] = reopen.hotspots_px(
+        region, session.get(resp["session"])["hotspots"],
+        is_order_photo=lambda s: _is_order_photo(s, real))
     resp["order"] = {"folder": real, "title": order.title,
                      "approved": orderstudio.approval_ok(order, state),
                      "photo_view": orderstudio.photo_view(order, state, spec,
@@ -2216,8 +1727,9 @@ async def order_photo(session_id: str = Form(...), file: str = Form(""),
         session.update(session_id, hotspots=spots, spec=None, order_view=out["view"],
                        order_photo=orderstudio._photo_fields(out["view"]))
     answer = {k: v for k, v in out.items() if k not in ("state", "view")}
-    answer["hotspots"] = _hotspots_px(region, spots, order.dir)
-    answer["crop_px"] = _crop_to_overview_px(region.geo, out["view"].crop)
+    answer["hotspots"] = reopen.hotspots_px(
+        region, spots, is_order_photo=lambda s: _is_order_photo(s, order.dir))
+    answer["crop_px"] = reopen.crop_to_overview_px(region.geo, out["view"].crop)
     return answer
 
 def _under(path, root):
@@ -2278,7 +1790,7 @@ if debug.enabled():
         queues={"render": QUEUE, "build": BUILD_QUEUE, "proof": PROOF_QUEUE},
         caches={"base": BASE_CACHE, "ink": INK_CACHE},
         started=STARTED, forms=DEBUG_FORMS, regions=REGIONS,
-        proof_form=_proof_form_for, crop_px=_crop_to_overview_px))
+        proof_form=reopen.proof_form, crop_px=reopen.crop_to_overview_px))
 
 app.mount("/regions", StaticFiles(directory=REGIONS_ROOT), name="regions")
 # The studio is found beside this module, never through the cwd: the Mac app runs

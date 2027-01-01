@@ -156,7 +156,7 @@ def test_rasterize_composites_terminus_pins():
                            compass=False)   # the rose's ground disc would cover the probe
     img = rasterize(spec, dpi=96, region_dir=REGION_DIR, hydro={"lakes": [], "rivers": []})
     out = np.asarray(img).astype(int)
-    from app.render import TERMINUS_INK
+    from app.route import TERMINUS_INK
     # start point (crop[0]+3000, crop[1]+3000) -> px (96, 1056) at 9x12 @ 96 dpi
     patch = out[1056-8:1056+8, 96-8:96+8]
     d = np.linalg.norm(patch - np.array(TERMINUS_INK), axis=2)
@@ -174,7 +174,7 @@ def test_water_fills_lake_area():
     dry = rasterize(spec, dpi=96, region_dir=REGION_DIR, hydro={"lakes": [], "rivers": []})
     wet = rasterize(spec, dpi=96, region_dir=REGION_DIR,
                     hydro={"lakes": [{"coords": lake, "name": "L"}], "rivers": []})
-    from app.render import WATER_FILL
+    from app.water import WATER_FILL
     a = np.asarray(dry); b = np.asarray(wet)
     assert not np.array_equal(a, b)                       # water changed the image
     px = b[wet.size[1] // 2, wet.size[0] // 2]            # centre of the lake

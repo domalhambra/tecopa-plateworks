@@ -40,7 +40,7 @@ DAYS = ["2024-06-01", "2024-06-02"]                # H is older, V is newer
 
 
 def _is_gold(px, tol=60):
-    return np.linalg.norm(px.astype(float) - np.array(render.TRACK_INK, float)) < tol
+    return np.linalg.norm(px.astype(float) - np.array(route.TRACK_INK, float)) < tol
 
 
 def test_weave_default_is_the_summed_path():

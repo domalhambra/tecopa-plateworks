@@ -147,10 +147,12 @@ def test_manifest_region_gate_refuses_a_drifted_plate_before_the_pack_check(tmp_
     """Reprint and continue resolve their plate here. Geometry is checked BEFORE the
     pack-version comparison, so allow_plate_mismatch can never walk past an orphan."""
     from types import SimpleNamespace
+    from app import reopen
     plates(orphan=_plate(tmp_path, "orphan", GOOD, SHIFTED))
     spec = SimpleNamespace(region_id="orphan", labels=False, biome=False, dry_lakes=False)
-    with pytest.raises(HTTPException) as ei:
-        main._manifest_region_or_422(spec, "reprinted", manifest=None,
-                                     allow_plate_mismatch=True)
-    assert ei.value.status_code == 503
-    assert ei.value.detail.startswith("Plate orphan can't render:")
+    with pytest.raises(reopen.PlateNotReadyError) as ei:
+        reopen.resolve_plate(spec, "reprint", {}, main.REGIONS,
+                             allow_plate_mismatch=True)
+    http = main._reopen_http(ei.value)
+    assert http.status_code == 503
+    assert http.detail.startswith("Plate orphan can't render:")

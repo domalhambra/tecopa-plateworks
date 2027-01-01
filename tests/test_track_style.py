@@ -21,7 +21,7 @@ LINE = np.array([[100.0, 500.0], [900.0, 500.0]])   # horizontal, mid-canvas
 
 def _gold_band_height(out, col, tol):
     """Count pixels in one column whose color is within tol of the track ink."""
-    d = np.linalg.norm(out[:, col, :].astype(float) - np.array(render.TRACK_INK, float), axis=1)
+    d = np.linalg.norm(out[:, col, :].astype(float) - np.array(route.TRACK_INK, float), axis=1)
     return int((d < tol).sum())
 
 
@@ -38,7 +38,7 @@ def test_single_pass_track_is_near_solid_gold():
     assert _gold_band_height(out, 200, tol=70) >= 7
     # ...and NEAR-SOLID, not a wash: the core must sit close to the ink color.
     # (The old K=1.15 single-pass opacity ~0.65 measures ~42 here; near-solid ~16.)
-    core = np.linalg.norm(out[200, 200].astype(float) - np.array(render.TRACK_INK, float))
+    core = np.linalg.norm(out[200, 200].astype(float) - np.array(route.TRACK_INK, float))
     assert core < 30, f"line core {core:.0f} from ink -- a wash, not near-solid"
 
 
@@ -70,7 +70,7 @@ def test_casing_is_light_paper_halo():
     # the halo flanking the gold must be CLEARLY lighter than the background
     out = _ink([LINE])
     col = out[:, 200, :].astype(int)
-    rows = np.where(np.linalg.norm(col - np.array(render.TRACK_INK), axis=1) < 70)[0]
+    rows = np.where(np.linalg.norm(col - np.array(route.TRACK_INK), axis=1) < 70)[0]
     above = col[rows.min() - 3]                  # sample just outside the gold edge
     assert above.sum() > 3 * 140, f"halo {above} is not a light paper halo"
 
@@ -125,13 +125,13 @@ def test_track_color_swatch_honored():
     out = _ink([LINE], track_rgb=rust)
     core = out[200, 200].astype(float)
     assert np.linalg.norm(core - np.array(rust)) < 30, f"core {core} not rust"
-    assert np.linalg.norm(core - np.array(render.TRACK_INK)) > 60, "still gold"
+    assert np.linalg.norm(core - np.array(route.TRACK_INK)) > 60, "still gold"
 
 
 def test_track_halo_zero_removes_outline():
     # halo slider at 0: the pixels flanking the line stay background, not paper
     out = _ink([LINE], track_halo=0.0)
     col = out[:, 200, :].astype(int)
-    rows = np.where(np.linalg.norm(col - np.array(render.TRACK_INK), axis=1) < 70)[0]
+    rows = np.where(np.linalg.norm(col - np.array(route.TRACK_INK), axis=1) < 70)[0]
     above = col[rows.min() - 3]
     assert abs(int(above.sum()) - 3 * 128) < 30, f"halo still present: {above}"

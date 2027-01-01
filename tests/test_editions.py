@@ -511,10 +511,10 @@ def test_proof_form_keys_are_proof_route_parameters():
     # misspelled key would silently lose a picture decision) -- and, between a
     # journey-light print and a custom device, every form field the route reads is
     # named, so a field added to the route cannot be forgotten here.
-    from app import main
+    from app import reopen
     params = _proof_params()
     wp = wallpaper.custom_preset(1600, 900, 120.0).spec_fields()
-    forms = [main._proof_form_for(s) for s in (
+    forms = [reopen.proof_form(s) for s in (
         _spec(),
         _spec(light_mode="journey", sun_azimuth_deg=250.0, sun_altitude_deg=20.0),
         _spec(**wp))]
@@ -528,17 +528,17 @@ def test_proof_form_keys_are_proof_route_parameters():
 def test_proof_form_makes_each_value_of_a_crafted_spec_a_form_scalar():
     # the spec comes out of an uploaded file, and validate() still lets these through:
     # a title that is not a string, a bool in a number field, a journey with no sun
-    from app import main
-    form = main._proof_form_for(_spec(title_text=["x", "y"], soft_light=True,
-                                      track_width_pt=True, light_mode="journey",
-                                      sun_azimuth_deg=None, sun_altitude_deg=None))
+    from app import reopen
+    form = reopen.proof_form(_spec(title_text=["x", "y"], soft_light=True,
+                                   track_width_pt=True, light_mode="journey",
+                                   sun_azimuth_deg=None, sun_altitude_deg=None))
     assert form["title"] == "-"
     assert form["soft_light"] == 1.0 and type(form["soft_light"]) is float
     assert type(form["track_width_pt"]) is float
     assert "sun_azimuth_deg" not in form and "sun_altitude_deg" not in form
     assert all(isinstance(v, (str, bool, int, float)) for v in form.values())
     # a title of spaces would regrow the region name at the next proof
-    assert main._proof_form_for(_spec(title_text="   "))["title"] == "-"
+    assert reopen.proof_form(_spec(title_text="   "))["title"] == "-"
 
 
 # ---- endpoint: hostile manifests (the untrusted-input surface) ----

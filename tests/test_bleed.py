@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from app import render, serialize
+from app import render, route, serialize
 from app.spec import CompositionSpec, SpecError, OffDemError, BLEED_MAX_IN
 from conftest import synthetic_region
 # _cfg/_spec: local copies of the shared spec helpers (formerly in test_profile_rev)
@@ -178,7 +178,7 @@ def test_full_bleed_render_keeps_furniture_off_the_bleed_band():
     img = np.asarray(render.rasterize(s, 96, REGION_DIR).convert("RGB"))
     bpx = round(0.125 * 96)
     kl = round(furniture.KEYLINE_INSET_IN * 96)
-    ink = np.array(render.TERMINUS_INK)
+    ink = np.array(route.TERMINUS_INK)
 
     def has_ink(region):
         return (np.abs(region.astype(int) - ink).sum(axis=-1) < 60).any()

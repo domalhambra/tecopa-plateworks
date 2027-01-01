@@ -876,7 +876,7 @@ then bound the photo keys (`provenance.bound_photo_keys`: a hotspot's `box`, `cr
 `source`; a malformed key is dropped from its hotspot, never an error). Every
 new verb that turns an uploaded file into a spec goes through it. `/api/reprint/inspect`
 is the deliberate exception: it reads manifest fields only, and builds no spec.
-Nothing has checked those fields, so `main._inspect_fields` gives each one a type and a
+Nothing has checked those fields, so `reopen.InspectedManifest` gives each one a type and a
 fallback. Add a new key of the reply there, never as a raw read: NaN in one key made
 the whole reply a 500. `tests/test_panel_api.py` holds the hostile files.
 The zTXt keyword `trailprint` is frozen forever, and

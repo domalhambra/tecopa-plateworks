@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-from app import main, panels, provenance
+from app import main, panels, provenance, reopen
 from tests.test_panels import set_spec
 
 REGION_DIR = "regions/lassen_ca"
@@ -77,7 +77,7 @@ def test_a_single_sheet_proof_is_not_touched():
 
 
 def test_the_proof_form_carries_both_fields():
-    form = main._proof_form_for(set_spec(3, 2.0, "wide"))
+    form = reopen.proof_form(set_spec(3, 2.0, "wide"))
     assert form["panels"] == 3 and form["panel_gap"] == 2.0
     assert type(form["panels"]) is int and type(form["panel_gap"]) is float
 
@@ -387,7 +387,7 @@ def _put(manifest, path, value):
 
 
 def test_inspect_reads_a_well_formed_set_as_it_is():
-    f = main._inspect_fields(_honest())
+    f = reopen.InspectedManifest.parse(_honest()).reply()
     assert f == {"manifest_version": 1, "engine": "tecopa-plateworks",
                  "region_id": "lassen_ca",
                  "sources": [{"filename": "a.gpx", "sha256": "ab" * 32, "bytes": 3}],
@@ -416,8 +416,8 @@ def _raw_read(m):
 def test_a_frozen_manifest_reads_the_same_typed_as_raw(path):
     # the typed read changes nothing for a well-formed file, old or new
     m = json.load(open(path))
-    assert main._inspect_fields(m) == _raw_read(m)
-    assert main._inspect_fields(_honest()) == _raw_read(_honest())
+    assert reopen.InspectedManifest.parse(m).reply() == _raw_read(m)
+    assert reopen.InspectedManifest.parse(_honest()).reply() == _raw_read(_honest())
 
 
 @pytest.mark.parametrize("path,value,want", [
@@ -555,8 +555,8 @@ def test_a_frozen_manifest_reads_the_same_typed_as_raw(path):
     (("animation",), {"note": [LONE]}, {"animation": None}),
 ], ids=_short)
 def test_inspect_types_each_field_and_leaves_its_neighbours(path, value, want):
-    honest = main._inspect_fields(_honest())
-    got = main._inspect_fields(_put(_honest(), path, value))
+    honest = reopen.InspectedManifest.parse(_honest()).reply()
+    got = reopen.InspectedManifest.parse(_put(_honest(), path, value)).reply()
     assert got == {**honest, **want}
     json.dumps(got, allow_nan=False)                 # raises on NaN or Infinity
 
@@ -564,7 +564,7 @@ def test_inspect_types_each_field_and_leaves_its_neighbours(path, value, want):
 @pytest.mark.parametrize("spec", [None, [], [1, 2], "spec", 7, NAN, True, _nested(3000)],
                          ids=_short)
 def test_inspect_reads_a_spec_that_is_not_a_dict_as_an_empty_one(spec):
-    got = main._inspect_fields({**_honest(), "spec": spec})
+    got = reopen.InspectedManifest.parse({**_honest(), "spec": spec}).reply()
     assert got == {"manifest_version": 1, "engine": "tecopa-plateworks",
                    "region_id": "lassen_ca",              # the top-level one
                    "sources": [{"filename": "a.gpx", "sha256": "ab" * 32, "bytes": 3}],
@@ -576,7 +576,7 @@ def test_inspect_reads_a_spec_that_is_not_a_dict_as_an_empty_one(spec):
 def test_a_stray_panel_key_on_a_single_sheet_is_not_reported():
     # the review's file: one sheet, and a panel key that says 2 of 3
     m = _put(_put(_honest(), ("spec", "panels"), 1), ("spec", "panel_gap_in"), 0.0)
-    got = main._inspect_fields(m)
+    got = reopen.InspectedManifest.parse(m).reply()
     assert (got["panels"], got["panel_gap_in"], got["panel"]) == (1, 0.0, None)
 
 
@@ -584,11 +584,10 @@ def test_an_inspect_reply_that_cannot_be_json_drops_its_free_form_parts():
     # the last guard: the route encodes its reply once, here, and never as a 500
     for bad in (NAN, INF, LONE):
         reply = {"panels": 1, "sources": [bad], "lineage": [bad], "animation": {"dpi": bad}}
-        r = main._inspect_response(reply)
-        assert r.status_code == 200 and r.media_type == "application/json"
-        assert json.loads(r.body) == {"panels": 1, "sources": [], "lineage": [],
-                                      "animation": None}
-    assert json.loads(main._inspect_response({"panels": 3, "sources": [1]}).body) == {
+        raw = reopen.encode_inspect(reply)
+        assert json.loads(raw) == {"panels": 1, "sources": [], "lineage": [],
+                                   "animation": None}
+    assert json.loads(reopen.encode_inspect({"panels": 3, "sources": [1]})) == {
         "panels": 3, "sources": [1]}
 
 

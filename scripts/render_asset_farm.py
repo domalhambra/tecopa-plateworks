@@ -109,7 +109,7 @@ from app.regions import discover, Region
 from app.ingest import Track
 from app.density import hotspots
 from app.spec import CompositionSpec
-from app import render, provenance, timelapse, wallpaper
+from app import render, route, provenance, timelapse, wallpaper
 from app.orderspec import order_look
 from scripts.story_config import StoryError, story_for
 from scripts.track_network import PinError, load_network, network_tracks
@@ -636,7 +636,7 @@ def _ink_window(img, cw, ch, block=INK_BLOCK, tol=INK_TOL):
     and lose it), row-band by row-band, then summed down into `block`-sized cells; the
     window scan runs over that coarse grid, so it is a few thousand adds, not millions.
     Candidate offsets are the grid pitch, clamped to keep the window inside the sheet."""
-    ink = np.array(render.TRACK_INK, np.int16)
+    ink = np.array(route.TRACK_INK, np.int16)
     w, h = img.size
     gw, gh = -(-w // block), -(-h // block)
     grid = np.zeros((gh, gw), np.int32)

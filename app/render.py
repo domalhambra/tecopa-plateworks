@@ -13,8 +13,6 @@ from app.relief import shaded_relief, TEXTURE_RADIUS_M, VALLEY_RADIUS_M
 from app import contours, fonts, furniture, provenance, route, serialize, water
 from app.canvas import Box, Canvas
 from app import panels as panel_geo
-from app.route import TERMINUS_INK, TERMINUS_RING, TRACK_CASING, TRACK_INK
-from app.water import WATER_FILL
 
 MARGIN_FRAC = 0.06   # read a little past the crop so shadows entering the frame are correct
 # Fabricated-terrain guard (invariant 5 / red-team V1-1): if more than this fraction

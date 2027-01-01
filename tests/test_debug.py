@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from app import basecache, debug, geo, jobs, main, serialize, session
+from app import basecache, debug, geo, jobs, main, reopen, serialize, session
 from app.ingest import Track
 from app.spec import CompositionSpec
 from starlette.requests import Request
@@ -27,7 +27,7 @@ def _client():
     app.include_router(debug.build_router(
         queues={"render": q}, caches={"base": basecache.BaseCache(1000)},
         started=time.time() - 5, forms=main.DEBUG_FORMS, regions=main.REGIONS,
-        proof_form=main._proof_form_for, crop_px=main._crop_to_overview_px))
+        proof_form=reopen.proof_form, crop_px=reopen.crop_to_overview_px))
     # the routes answer only a local Host header, and TestClient's default is "testserver"
     return TestClient(app, base_url="http://127.0.0.1"), q
 
@@ -308,7 +308,7 @@ def test_proof_form_and_crop_stamp_the_same_spec_again():
     body = r.json()
     assert set(body) == {"proof_form", "crop"}
     form, crop = body["proof_form"], body["crop"]
-    assert form == main._proof_form_for(first)
+    assert form == reopen.proof_form(first)
     assert set(form) <= set(inspect.signature(main.proof).parameters)
     assert isinstance(crop, list) and len(crop) == 4
     assert all(type(v) in (int, float) for v in crop), crop
