@@ -264,7 +264,7 @@ def test_approval_ok_needs_a_saved_spec_and_a_matching_hash(order):
 
 
 def test_continue_still_answers_its_shape(client):
-    from app.main import _proof_form_for  # noqa: F401  (the helper continue shares with Open)
+    from app.reopen import proof_form  # noqa: F401  (the helper continue shares with Open)
     sample = open("tests/fixtures/sample.gpx", "rb").read()
     j = client.post("/api/upload", files=[("files", ("a.gpx", sample, "application/gpx+xml"))]).json()
     cfg = json.load(open("regions/lassen_ca/region.json"))
@@ -399,12 +399,6 @@ def test_a_proof_with_no_changes_saves_the_spec_prepare_proofed(client, order):
     state = od.read_state(order)
     assert orderspec.spec_hash(orderspec.order_spec(order, state)) == \
         orderspec.spec_hash(default)
-
-
-def test_main_keeps_the_credit_line_it_always_had():
-    from app import credit, main
-    assert main.credit_line is credit.credit_line
-    assert main.CREDIT_DATASETS is credit.CREDIT_DATASETS
 
 
 @pytest.mark.parametrize("error", ["paper", "spec"])

@@ -80,9 +80,11 @@ def test_year_span_relocated_to_spec():
     assert year_span([None, None]) == ""
     assert year_span(None) == ""
 
-def test_render_year_span_delegates_to_spec():
-    s = _spec(track_days=["2023-01-01", "2025-12-31"])
-    assert render._year_span(s) == year_span(s.track_days) == "2023–2025"
+def test_stats_line_uses_spec_year_span():
+    from app import furniture
+    s = _spec(edition=2, track_days=["2023-01-01", "2025-12-31"])
+    assert year_span(s.track_days) == "2023–2025"
+    assert furniture.stats_line(s).startswith("EDITION 2 · 2023–2025")
 
 def test_year_span_ignores_non_ascii_digits():
     # str.isdigit() accepts Unicode digits ('٢٠٢٣'.isdigit() is True), but those are
@@ -93,7 +95,7 @@ def test_year_span_ignores_non_ascii_digits():
     assert year_span(["²⁰²⁴-06-01", "2024-06-01"]) == "2024"   # superscripts
 
 def test_download_name_is_latin1_safe_for_crafted_track_days():
-    from app.main import download_name
+    from app.delivery import name as download_name
     name = download_name(_spec(track_days=["٢٠٢٣-06-01"]))
     assert name == "tecopa_lassen_ca.png"
     name.encode("latin-1")   # what Starlette's header encoding requires
@@ -102,29 +104,29 @@ def test_download_name_is_latin1_safe_for_crafted_track_days():
 # ---- unit: download_name ----
 
 def test_download_name_edition_one_has_no_edition_suffix():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(edition=1, track_days=["2024-06-01"])
     assert download_name(s) == "tecopa_lassen_ca_2024.png"
 
 def test_download_name_edition_three_with_span():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(edition=3, track_days=["2024-06-01", "2026-07-04"])
     assert download_name(s) == "tecopa_lassen_ca_edition-3_2024-2026.png"
     # charset by construction: [a-z0-9._-] only
     assert all(c in "abcdefghijklmnopqrstuvwxyz0123456789._-" for c in download_name(s))
 
 def test_download_name_dayless_has_no_span():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(track_days=[None])
-    assert download_name(s, fmt="pdf") == "tecopa_lassen_ca.pdf"
+    assert download_name(s, ext="pdf") == "tecopa_lassen_ca.pdf"
 
 def test_download_name_does_not_repeat_the_tecopa_prefix():
     # sample-kit finding #10: the Tecopa plate's id already starts with "tecopa", so
     # the prefix doubled into "tecopa_tecopa_ca". Every other plate keeps its name.
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(region_id="tecopa_ca", crs="EPSG:32611", track_days=["2024-06-01"])
     assert download_name(s) == "tecopa_ca_2024.png"
-    from app.main import download_stem
+    from app.delivery import stem as download_stem
     assert download_stem("tecopa_ca") == "tecopa_ca"      # the wallpaper members' stem
     assert download_stem("lassen_ca") == "tecopa_lassen_ca"
     assert download_stem("tushar_beaver_ut") == "tecopa_tushar_beaver_ut"
@@ -133,11 +135,11 @@ def test_download_name_does_not_repeat_the_tecopa_prefix():
     assert download_stem("tecopah_nv") == "tecopa_tecopah_nv"
 
 def test_download_name_film_and_wallpaper_kinds():
-    from app.main import download_name
+    from app.delivery import name as download_name
     s = _spec(edition=2, track_days=["2024-06-01", "2025-06-01"])
-    assert download_name(s, kind="_film", fmt="webp") == \
+    assert download_name(s, kind="_film", ext="webp") == \
         "tecopa_lassen_ca_edition-2_2024-2025_film.webp"
-    assert download_name(s, kind="_wallpapers", fmt="zip") == \
+    assert download_name(s, kind="_wallpapers", ext="zip") == \
         "tecopa_lassen_ca_edition-2_2024-2025_wallpapers.zip"
 
 
@@ -152,7 +154,7 @@ def _region_stub(tmp_path, sources=None, write=True):
     return R()
 
 def test_credit_line_maps_the_known_datasets(tmp_path):
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [
         {"dataset": "USGS 3DEP 10 m DEM"},
         {"dataset": "USGS NHD waterbodies + network flowlines"},
@@ -164,7 +166,7 @@ def test_credit_line_maps_the_known_datasets(tmp_path):
 def test_credit_line_unrecognized_dataset_passes_through_verbatim(tmp_path):
     # the point of data-driving this: a future non-PD plate automatically carries
     # its required credit instead of relying on memory.
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [{"dataset": "USGS 3DEP 10 m DEM"},
                                 {"dataset": "Ordnance Survey OpenData (OGL v3)"}])
     assert credit_line(r) == "Terrain USGS 3DEP - Ordnance Survey OpenData (OGL v3)"
@@ -172,7 +174,7 @@ def test_credit_line_unrecognized_dataset_passes_through_verbatim(tmp_path):
 def test_credit_line_names_a_hole_filled_plate_once(tmp_path):
     # a dynamic grid whose holes were filled from the static tiles records two 3DEP
     # sources (region_prep.write_sources_manifest); the credit names 3DEP once
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [
         {"dataset": "USGS 3DEP dynamic service, 210 m"},
         {"dataset": "USGS 3DEP 30 m DEM, filling holes the dynamic service left",
@@ -184,13 +186,13 @@ def test_credit_line_names_a_hole_filled_plate_once(tmp_path):
     assert credit_line(r) == LASSEN_CREDIT
 
 def test_credit_line_missing_or_empty_sources_is_blank(tmp_path):
-    from app.main import credit_line
+    from app.credit import credit_line
     assert credit_line(_region_stub(tmp_path, write=False)) == ""   # no sources.json
     assert credit_line(_region_stub(tmp_path, sources=[])) == ""    # empty list
 
 def test_credit_line_is_always_spec_valid(tmp_path):
     # derived truth must never 422 a proof: non-ASCII drops, the length caps
-    from app.main import credit_line
+    from app.credit import credit_line
     r = _region_stub(tmp_path, [{"dataset": "Données Québec " + "x" * 300}])
     line = credit_line(r)
     assert len(line) <= CREDIT_MAX_CHARS
@@ -228,27 +230,31 @@ def test_credit_text_bounds_rejected():
 # ---- unit: the cartouche grows a credit row ----
 
 def test_title_block_metrics_grow_when_credit_present():
-    d = ImageDraw.Draw(Image.new("RGBA", (100, 100)), "RGBA")
+    from app import furniture
+    from app.canvas import Canvas
     s0 = _spec(title_text="Eagle Lake")
     s1 = _spec(title_text="Eagle Lake", credit_text=LASSEN_CREDIT)
-    m0 = render._title_block_metrics(s0, d, dpi=96)
-    m1 = render._title_block_metrics(s1, d, dpi=96)
-    assert m1["bh"] > m0["bh"], "credit row did not add height to the plate"
-    assert m1["credit"] == LASSEN_CREDIT.upper()          # tracked caps, like the stats
+    c0, c1 = Canvas.of(s0, 96), Canvas.of(s1, 96)
+    m0 = furniture.stack(s0, c0, c0.box).cartouche
+    m1 = furniture.stack(s1, c1, c1.box).cartouche
+    assert m1.box.height > m0.box.height, "credit row did not add height to the plate"
+    assert m1.sublines[-1][0].text == LASSEN_CREDIT.upper()  # tracked caps, like the stats
 
 def test_credit_paints_only_inside_a_title_block():
+    from app import furniture
+    from app.canvas import Canvas
     w = h = 500
     blank = lambda: Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    with_credit = render._draw_title_block(
-        blank(), _spec(title_text="Eagle Lake", credit_text="Terrain USGS 3DEP"),
-        w, h, dpi=96)
-    without = render._draw_title_block(
-        blank(), _spec(title_text="Eagle Lake"), w, h, dpi=96)
+    s_cr = _spec(title_text="Eagle Lake", credit_text="Terrain USGS 3DEP")
+    s_no = _spec(title_text="Eagle Lake")
+    s_cl = _spec(title_text="", credit_text="Terrain USGS 3DEP")
+    c = Canvas(s_cr.crop, w, h, 96)
+    with_credit = furniture.draw_title_block(blank(), furniture.stack(s_cr, c, c.box))
+    without = furniture.draw_title_block(blank(), furniture.stack(s_no, c, c.box))
     assert not np.array_equal(np.asarray(with_credit), np.asarray(without))
     # no title block (clean mode) -> no credit painted, the sheet is untouched
     base = np.asarray(blank().convert("RGB"))
-    clean = render._draw_title_block(
-        blank(), _spec(title_text="", credit_text="Terrain USGS 3DEP"), w, h, dpi=96)
+    clean = furniture.draw_title_block(blank(), furniture.stack(s_cl, c, c.box))
     assert np.array_equal(base, np.asarray(clean.convert("RGB")))
 
 

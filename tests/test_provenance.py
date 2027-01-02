@@ -915,12 +915,12 @@ def _stamped_session_with_square_cut_photos(c, n=3):
 
 
 def test_a_pdf_final_with_photos_is_painted_at_full_photo_size_and_never_refused(monkeypatch):
-    from app import main, render
+    from app import render
     c = _client()
     sid = _stamped_session_with_square_cut_photos(c)
     painted = []
     real = render.rasterize
-    monkeypatch.setattr(main.render, "rasterize",
+    monkeypatch.setattr(render, "rasterize",
                         lambda spec, **kw: (painted.append(spec), real(spec, **kw))[1])
     assert c.post("/api/final", data={"session_id": sid}).status_code == 200
     full = [hs["photo"] for hs in painted[-1].hotspots if hs.get("photo")]

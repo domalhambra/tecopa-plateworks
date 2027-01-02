@@ -21,7 +21,9 @@ import numpy as np
 import pytest
 import rasterio
 
-from app import density, render
+from app import density, route
+from app.canvas import Canvas
+from app.relief import grain
 from app.ingest import Track
 from app.spec import CompositionSpec
 
@@ -107,10 +109,20 @@ def test_dateless_tracks_each_count_separately():
 
 
 # --------------------------------------------------------------------------
-# 2. render._ramp_array -- the per-vertex track colour ramp
+# 2. route._ramp -- the per-vertex track colour ramp
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("stops", [render._ELEV_RAMP, render._GRADE_RAMP])
+def _scalar_ramp(stops, t):
+    """The plain definition of the colour ramp, one value at a time: the reference."""
+    t = 0.0 if not np.isfinite(t) else float(min(1.0, max(0.0, t)))
+    for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
+        if t <= t1:
+            f = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
+            return tuple(int(round(c0[k] + (c1[k] - c0[k]) * f)) for k in range(3))
+    return stops[-1][1]
+
+
+@pytest.mark.parametrize("stops", [route.ELEVATION_RAMP, route.GRADE_RAMP])
 def test_ramp_array_matches_the_scalar_ramp(stops):
     stop_ts = np.array([s[0] for s in stops])
     vals = np.concatenate([
@@ -119,16 +131,16 @@ def test_ramp_array_matches_the_scalar_ramp(stops):
         stop_ts, stop_ts - 1e-16, stop_ts + 1e-16,     # exactly on / astride a stop
         np.linspace(0.0, 1.0, 2001),                   # dense: hits half-way roundings
     ])
-    want = np.array([render._ramp(stops, v) for v in vals], np.uint8)
-    assert np.array_equal(render._ramp_array(stops, vals), want)
+    want = np.array([_scalar_ramp(stops, v) for v in vals], np.uint8)
+    assert np.array_equal(route._ramp(stops, vals), want)
 
 
 def test_ramp_array_handles_an_empty_track():
-    assert render._ramp_array(render._ELEV_RAMP, np.zeros(0)).shape == (0, 3)
+    assert route._ramp(route.ELEVATION_RAMP, np.zeros(0)).shape == (0, 3)
 
 
 # --------------------------------------------------------------------------
-# 3. render._sample_dem_open -- bulk DEM point sampling
+# 3. route.elevations -- bulk DEM point sampling
 # --------------------------------------------------------------------------
 
 def _dem_path():
@@ -154,7 +166,10 @@ def test_bulk_dem_sampling_matches_rasterio_sample(where):
     with rasterio.open(_dem_path()) as ds:
         want = np.array([v[0] for v in ds.sample(
             [(float(x), float(y)) for x, y in xy])], dtype=float)
-        got = np.asarray(render._sample_dem_open(ds, xy), dtype=float)
+        rows, cols = (np.asarray(v) for v in rasterio.transform.rowcol(ds.transform, *xy.T))
+        want[(rows < 0) | (rows >= ds.height) | (cols < 0) | (cols >= ds.width)
+             | (want == ds.nodata)] = np.nan
+        got = route.elevations(ds, xy)
     assert np.array_equal(got, want, equal_nan=True)
 
 
@@ -166,14 +181,14 @@ def test_bulk_sampling_falls_back_when_the_window_would_be_huge(monkeypatch):
     bx = cfg["bounds"]
     xy = np.array([[bx[0] + 10.0, bx[1] + 10.0], [bx[2] - 10.0, bx[3] - 10.0]])
     with rasterio.open(_dem_path()) as ds:
-        windowed = np.asarray(render._sample_dem_open(ds, xy), dtype=float)
-        monkeypatch.setattr(render, "DEM_SAMPLE_WINDOW_MAX_PX", 1)
-        per_point = np.asarray(render._sample_dem_open(ds, xy), dtype=float)
+        windowed = route.elevations(ds, xy)
+        monkeypatch.setattr(route, "DEM_WINDOW_MAX_PX", 1)
+        per_point = route.elevations(ds, xy)
     assert np.array_equal(windowed, per_point, equal_nan=True)
 
 
 # --------------------------------------------------------------------------
-# 4. render._polyline_px -- projecting a route to sheet pixels
+# 4. Canvas.line -- projecting a route to sheet pixels
 # --------------------------------------------------------------------------
 
 def test_polyline_projection_matches_the_per_vertex_form():
@@ -186,20 +201,8 @@ def test_polyline_projection_matches_the_per_vertex_form():
         track = (np.column_stack([rng.uniform(crop[0] - 1e4, crop[2] + 1e4, n),
                                   rng.uniform(crop[1] - 1e4, crop[3] + 1e4, n)])
                  if n else np.zeros((0, 2)))
-        dx, dy = float(rng.integers(0, 400)), float(rng.integers(0, 400))
-        want = [(px + dx, py + dy) for px, py in
-                (render._crs_to_px(x, y, crop, out_w, out_h) for x, y in track)]
-        assert render._polyline_px(track, crop, out_w, out_h, dx, dy) == want
-
-
-def test_polyline_cache_returns_the_same_points_every_time():
-    crop = (0.0, 0.0, 1000.0, 2000.0)
-    tracks = [np.array([[10.0, 20.0], [900.0, 1900.0]]), np.zeros((0, 2))]
-    cache = render._PolylineCache(tracks, crop, 100, 200, 3.0, 4.0)
-    first = cache.points(0)
-    assert cache.points(0) == first
-    assert first == render._polyline_px(tracks[0], crop, 100, 200, 3.0, 4.0)
-    assert cache.points(1) == []
+        canvas = Canvas(crop, out_w, out_h, 96)
+        assert canvas.line(track) == [canvas.at(x, y) for x, y in track]
 
 
 # --------------------------------------------------------------------------
@@ -207,13 +210,14 @@ def test_polyline_cache_returns_the_same_points_every_time():
 # --------------------------------------------------------------------------
 
 def test_font_cache_returns_one_instance_per_thread_and_size():
-    a = render._font(24)
-    assert render._font(24) is a
-    assert render._font(25) is not a
+    from app import fonts
+    a = fonts.font(24)
+    assert fonts.font(24) is a
+    assert fonts.font(25) is not a
     out = {}
 
     def other():
-        out["font"] = render._font(24)
+        out["font"] = fonts.font(24)
 
     import threading
     t = threading.Thread(target=other)
@@ -225,35 +229,37 @@ def test_font_cache_returns_one_instance_per_thread_and_size():
 
 
 def test_font_cache_follows_the_env_override(monkeypatch):
-    plain = render._font(30)
+    from app import fonts
+    plain = fonts.font(30)
     monkeypatch.setenv("TECOPA_FONT", "DejaVuSans.ttf")
-    assert render._font(30) is not plain
+    assert fonts.font(30) is not plain
 
 
 # --------------------------------------------------------------------------
-# 6. _composite_ink_layer -- the two alpha blends, restricted to the ink support
+# 6. route.ink -- the blend, over a strand's own pixels only
 # --------------------------------------------------------------------------
-# The blends used to run over the whole sheet for a raster that is non-zero on ~1% of
-# it. Restricting them to the support is byte-identical by the same float argument the
-# sparse packing already rests on: where `op` is 0 the blend is `img*1.0 + col*0.0`,
-# which IS `img` in float32, and gaussian_filter's finite support makes `op` exactly 0.0
-# off the ribbon. These tests keep the DENSE blend inline, verbatim, and assert the
-# restricted one agrees -- the same shape as the four rewrites above.
+# A strand keeps the pixels where its ink or its halo is not zero. Anywhere else the blend
+# is `sheet * 1.0 + colour * 0.0`, which is `sheet` in float32. The reference below blends
+# the whole sheet, and the two must agree to the last bit.
 
-def _dense_composite(img, spec, layer):
-    """`_composite_ink_layer` as it stood before the support restriction, verbatim."""
-    if layer.cas is not None:
-        casing_op = (spec.track_halo * np.clip(layer.cas, 0, 1))[..., None]
-        casing_col = np.array(render.TRACK_CASING, np.float32) / 255.0
-        img = img * (1 - casing_op) + casing_col[None, None, :] * casing_op
-    op = np.clip(layer.op, 0.0, spec.track_max_darken)
-    op = (op * layer.gf)[..., None]
-    if layer.ink is not None:
-        img = img * (1 - op) + layer.ink * op
-    else:
-        ink = np.array(spec.track_rgb, np.float32) / 255.0
-        img = img * (1 - op) + ink[None, None, :] * op
-    return img
+def _dense_ink(base, spec):
+    """The same route, blended over every pixel of the sheet."""
+    canvas, groups = Canvas.of(spec, _COMP_DPI), route.journeys(spec)
+    colours = route.track_colours(spec, REGION_DIR, _cfg())
+    field = None if colours is None else route._colour_field(spec, canvas, colours)
+    tooth = np.clip(grain(base.shape[:2], max(1.0, spec.grain_cell_in * _COMP_DPI),
+                          route.INK_GRAIN, spec.seed), 0, 1).reshape(-1, 1)
+    sheet = base.reshape(-1, 3).astype(np.float32) / 255.0
+    parts = [[g] for g in route.oldest_first(spec, groups)] if spec.track_weave else [groups]
+    for part in parts:
+        ink, casing = route._rasters(spec, canvas, part)
+        if casing is not None:
+            halo = (spec.track_halo * np.clip(casing, 0, 1))[:, None]
+            sheet = sheet * (1 - halo) + np.array(route.TRACK_CASING, np.float32) / 255.0 * halo
+        op = np.clip(ink, 0.0, spec.track_max_darken)[:, None] * tooth
+        colour = np.array(spec.track_rgb, np.float32) / 255.0 if field is None else field
+        sheet = sheet * (1 - op) + colour * op
+    return (np.clip(sheet, 0, 1) * 255).astype(np.uint8).reshape(base.shape)
 
 
 _COMP_DPI = 96
@@ -283,18 +289,15 @@ def _comp_spec(n_journeys=3, **kw):
     return dataclasses.replace(s, tracks=tracks, track_days=days)
 
 
-def _comp_layers(spec):
-    colors = render._track_color_arrays(spec, REGION_DIR, _cfg())
-    return list(render._ink_layers(spec, *spec.pixel_size(_COMP_DPI), _COMP_DPI,
-                                   render._journey_groups(spec), track_colors=colors))
+def _strands(spec):
+    return route.strands(spec, Canvas.of(spec, _COMP_DPI), route.journeys(spec),
+                         route.track_colours(spec, REGION_DIR, _cfg()))
 
 
 def _sheet(spec, seed=3):
-    """A non-uniform float32 sheet in 0..1, so an off-support write cannot hide in a
-    flat field the way it would against a constant background."""
+    """A sheet of noise, so a write to the wrong pixel cannot hide in a flat field."""
     w, h = spec.pixel_size(_COMP_DPI)
-    rng = np.random.default_rng(seed)
-    return rng.random((h, w, 3), dtype=np.float32)
+    return np.random.default_rng(seed).integers(0, 256, (h, w, 3), dtype=np.uint8)
 
 
 _COMP_CASES = {
@@ -309,86 +312,27 @@ _COMP_CASES = {
 }
 
 
-@pytest.mark.parametrize("case", list(_COMP_CASES), ids=list(_COMP_CASES))
-def test_the_dense_composite_changes_nothing_off_the_ink_support(case):
-    """The claim the whole restriction rests on, asserted on the OLD code: off the
-    support the dense blend is an exact no-op, not merely a small one. If this ever
-    fails, restricting the composite is unsound and needs a revision, not a merge."""
+@pytest.mark.parametrize("case", list(_COMP_CASES))
+def test_ink_on_its_own_pixels_is_the_whole_sheet_blend_to_the_last_bit(case):
     spec = _comp_spec(**_COMP_CASES[case])
-    for layer in _comp_layers(spec):
-        img = _sheet(spec)
-        out = _dense_composite(img.copy(), spec, layer)
-        off = np.ones(layer.op.shape, bool)
-        off.reshape(-1)[render._ink_support(layer)] = False
-        assert np.array_equal(out[off], img[off]), (
-            f"{case}: the dense blend moved {int((out[off] != img[off]).any(-1).sum())} "
-            f"pixels that are off the ink support")
-
-
-@pytest.mark.parametrize("case", list(_COMP_CASES), ids=list(_COMP_CASES))
-def test_support_restricted_composite_is_byte_identical_to_the_dense_blend(case):
-    """Bit-for-bit, not close: this is the forever-contract on the most exacting
-    painter in the engine."""
-    spec = _comp_spec(**_COMP_CASES[case])
-    for layer in _comp_layers(spec):
-        img = _sheet(spec)
-        want = _dense_composite(img.copy(), spec, layer)
-        got = render._composite_ink_layer(img.copy(), spec, layer)
-        assert got.dtype == want.dtype
-        assert np.array_equal(got, want), f"{case}: the composite moved"
-
-
-def test_the_composite_and_the_packing_share_one_support_definition():
-    """Two definitions of "the support" that could drift is the bug this forecloses:
-    the packing drops `gf` and the colour field off ITS support, and the composite is
-    only sound there if it blends over exactly the same pixels."""
-    spec = _comp_spec(track_color_by="elevation")
-    for layer in _comp_layers(spec):
-        packed_idx = render._ink_pack(layer)[1]
-        assert np.array_equal(render._ink_support(layer), packed_idx)
-
-
-def test_inking_tracks_still_does_not_mutate_the_base_sheet():
-    """`_ink_tracks` copies to float before compositing, and a time-lapse inks many
-    journey prefixes onto ONE base -- so the base must survive being inked."""
-    spec = _comp_spec()
-    w, h = spec.pixel_size(_COMP_DPI)
-    base = (np.random.default_rng(11).random((h, w, 3)) * 255).astype(np.uint8)
+    base = _sheet(spec)
     before = base.copy()
-    render._ink_tracks(base, spec, w, h, _COMP_DPI)
-    assert np.array_equal(base, before)
+    got = route.ink(base, spec, _strands(spec))
+    assert np.array_equal(got, _dense_ink(base, spec))
+    assert not np.array_equal(got, base), "nothing was inked, so the match proves nothing"
+    assert np.array_equal(base, before), "a film inks many frames onto one base"
 
 
-def test_the_composite_writes_through_a_non_contiguous_sheet():
-    """The scatter reaches `img` only if `reshape(-1, 3)` is a VIEW. On a non-contiguous
-    sheet reshape silently COPIES, and without the guard every drop of ink would land in
-    the copy and be thrown away -- a blank route, not a crash."""
+def test_a_sheet_that_is_a_slice_of_a_wider_array_is_inked_too():
     spec = _comp_spec()
-    layer = _comp_layers(spec)[0]
-    w, h = spec.pixel_size(_COMP_DPI)
-    # a C-contiguous parent sliced down a channel-padded axis: the classic accidental view
-    parent = np.random.default_rng(5).random((h, w, 4), dtype=np.float32)
-    sheet = parent[:, :, :3]
-    assert not sheet.flags.c_contiguous
-    want = _dense_composite(np.ascontiguousarray(sheet), spec, layer)
-    got = render._composite_ink_layer(sheet, spec, layer)
-    assert np.array_equal(got, want)
-    # and the ink actually landed -- otherwise "identical to the dense blend" could be
-    # satisfied by a layer that inks nothing at all
-    assert not np.array_equal(got, sheet)
+    base = _sheet(spec)
+    sliced = np.dstack([base, base[..., :1]])[..., :3]
+    assert not sliced.flags.c_contiguous
+    strands = _strands(spec)
+    assert np.array_equal(route.ink(sliced, spec, strands), route.ink(base, spec, strands))
 
 
-def test_the_composite_is_a_no_op_for_a_layer_with_no_inked_pixels():
-    """A spec whose route inks nothing (no tracks at all) has an empty support. The
-    blends are skipped outright, and the sheet must come back untouched rather than
-    scaled or zeroed."""
+def test_a_poster_with_no_tracks_has_no_strand_and_keeps_its_sheet():
     spec = dataclasses.replace(_comp_spec(), tracks=[], track_days=[])
-    w, h = spec.pixel_size(_COMP_DPI)
-    layers = _comp_layers(spec)
-    assert layers, "expected one summed layer even with no tracks"
-    for layer in layers:
-        assert render._ink_support(layer).size == 0
-        img = _sheet(spec)
-        before = img.copy()
-        out = render._composite_ink_layer(img, spec, layer)
-        assert np.array_equal(out, before)
+    base = _sheet(spec)
+    assert _strands(spec) == [] and np.array_equal(route.ink(base, spec, []), base)

@@ -6,7 +6,7 @@
 import numpy as np
 from PIL import Image
 
-from app.render import TRACK_INK
+from app.route import TRACK_INK
 from scripts.render_asset_farm import _detail
 
 GROUND = (118, 110, 98)          # terrain-ish, nowhere near the gold

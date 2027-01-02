@@ -24,7 +24,7 @@ PBS_SHA256="e8891a012ad178d7afc0db4dcad611d6156e6402947578fc91acbbdf1930eebd"
 TGZ="$REPO/dist/.downloads/cpython-3.14.2+20260127-aarch64-apple-darwin-install_only.tar.gz"
 WH="$REPO/dist/.wheelhouse"
 ENGINE_PATHS=(app config region_prep.py scripts/order.py scripts/build_labels.py
-              scripts/dem_coverage.py scripts/bake_playa.py scripts/render_mockups.py
+              scripts/dem_coverage.py scripts/bake_playa.py
               scripts/verify_regions.py scripts/pack_region.py)
 
 # ------------------------------------------------------------- 1. Refuse

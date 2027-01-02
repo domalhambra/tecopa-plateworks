@@ -82,7 +82,7 @@ def test_an_unknown_kind_ranks_last_in_a_tie():
 
 
 def test_the_kind_rank_copy_matches_the_renderer():
-    from app import render
-    assert photocaption._KIND_RANK == {k: v[2] for k, v in render.GEO_KINDS.items()
+    from app import placenames
+    assert photocaption._KIND_RANK == {k: v.rank for k, v in placenames.KINDS.items()
                                        if k in photocaption._KIND_RANK}
-    assert set(photocaption._KIND_RANK) == set(render.GEO_KINDS)
+    assert set(photocaption._KIND_RANK) == set(placenames.KINDS)

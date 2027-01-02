@@ -3,8 +3,7 @@
 
 - solar position matches a published ephemeris; the schedule/anchor are deterministic;
 - archival light + no profile + no coloring is a STRICT no-op (byte-identical render);
-- journey mode changes the render deterministically and composes with High relief
-  (proof==final under the warp, last-frame==still holds);
+- journey mode changes the render deterministically;
 - the elevation profile and track coloring are DEM-derived (reprint-safe) and off by
   default; waypoints and per-vertex timing survive ingest + serialize.
 """
@@ -16,7 +15,7 @@ import os
 import numpy as np
 import pytest
 
-from app import ingest, render, serialize, solar, timelapse
+from app import ingest, render, serialize, solar, timelapse, route
 from app.regions import discover
 from app.spec import CompositionSpec, SpecError
 
@@ -111,13 +110,11 @@ def test_ingest_keeps_time_summit_and_waypoints():
     assert tr.t0 and tr.t1 and tr.lonlat is not None
     assert tr.coords_t is not None and np.isfinite(tr.coords_t).any()
     assert tr.summit_t is not None and tr.summit_ele is not None
-    wpts = ingest.load_waypoints(gpx, geo)
+    wpts = ingest.scan_waypoints(gpx, geo).spots
     assert len(wpts) == 1 and wpts[0]["label"] == "Camp" and wpts[0]["icon"] == "camp"
-    # roundtrip incl. the new per-vertex/summit fields, and old rows still load
-    tr2 = serialize.track_from_json(serialize.track_to_json(tr))
-    assert tr2.summit_t == tr.summit_t
-    assert serialize.track_from_json({"track_id": "x", "coords": [[0, 0], [1, 1]],
-                                      "day": None}).lonlat is None
+    # the debug route sends the timing as plain JSON: a vertex with no time is null
+    sent = json.loads(json.dumps(serialize.track_to_json(tr)))
+    assert sent["summit_t"] == tr.summit_t and len(sent["coords_t"]) == len(tr.coords)
 
 
 def test_route_has_no_timing():
@@ -162,15 +159,6 @@ def test_coloring_off_is_noop_on_and_changes_track():
     col = _render(_spec(track_color_by="elevation"))
     assert not np.array_equal(flat, col)
     assert np.array_equal(flat, _render(_spec(track_color_by="none")))
-
-
-def test_journey_composes_with_high_relief():
-    j = dict(light_mode="journey", sun_azimuth_deg=250.0, sun_altitude_deg=14.0,
-             golden_strength=0.8, track_color_by="grade", profile=True)
-    flat = _render(_spec(**j))
-    obl = _render(_spec(oblique=0.8, **j))
-    assert not np.array_equal(flat, obl)              # the warp changed the picture
-    assert np.array_equal(obl, _render(_spec(oblique=0.8, **j)))  # deterministic
 
 
 def test_bad_light_values_rejected():
@@ -333,10 +321,10 @@ def test_grade_colouring_varies_on_road_grades(tmp_path):
                            crop=(600000.0, 4400000.0, 610000.0, 4420000.0),
                            print_w_in=9, print_h_in=18, native_resolution_m=10,
                            tracks=[up, down], hotspots=[], track_color_by="grade")
-    cols_up, cols_down = render._track_color_arrays(spec, str(tmp_path), cfg)
-    flat = np.array(render._GRADE_RAMP[1][1], float)
-    steep_up = np.array(render._GRADE_RAMP[2][1], float)
-    steep_down = np.array(render._GRADE_RAMP[0][1], float)
+    cols_up, cols_down = route.track_colours(spec, str(tmp_path), cfg)
+    flat = np.array(route.GRADE_RAMP[1][1], float)
+    steep_up = np.array(route.GRADE_RAMP[2][1], float)
+    steep_down = np.array(route.GRADE_RAMP[0][1], float)
 
     def reach(cols, end):          # how far from flat toward `end`, 0..1
         c = cols[len(cols) // 2].astype(float)
@@ -345,5 +333,5 @@ def test_grade_colouring_varies_on_road_grades(tmp_path):
     assert reach(cols_up, steep_up) >= 0.4
     assert reach(cols_down, steep_down) >= 0.4
     # the same spec colours the same bytes (invariant 3)
-    again = render._track_color_arrays(spec, str(tmp_path), cfg)
+    again = route.track_colours(spec, str(tmp_path), cfg)
     assert all(np.array_equal(a, b) for a, b in zip((cols_up, cols_down), again))

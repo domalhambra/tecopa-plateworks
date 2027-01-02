@@ -1,102 +1,120 @@
 # app/jobs.py
-"""Render job queue at the compose->rasterize boundary.
-
-The handoff named this seam: compose decides the picture (the stamped
-CompositionSpec); rasterize paints it. That spec is the unit of work that crosses
-the boundary, so it is exactly the job payload. v1 runs the worker in a daemon
-thread (single process) so the UI doesn't block on a 300 dpi render; the same
-submit/status interface fronts a real broker + worker pool (Redis/Celery) later
-without the API or render code changing.
-
-TTL/eviction (red-team V1-8): finished job records were never dropped, so a long
-concierge session's registry grew unbounded. `ttl_seconds` bounds how long a
-done/error record is kept; submit() evicts expired records opportunistically."""
+"""Slow work off the request thread. A job is exactly one of four states, and each state
+holds only what is true in it: a `Done` has a result, a `Failed` has an error."""
 from __future__ import annotations
+
 import logging
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal
 
 log = logging.getLogger("tecopa.jobs")
 
-class ThreadJobQueue:
-    def __init__(self, ttl_seconds: float | None = None, max_concurrency: int = 1):
-        self._jobs: dict[str, dict] = {}
-        self._lock = threading.Lock()
+
+@dataclass(frozen=True, slots=True)
+class Queued:
+    created: float
+    state: Literal["queued"] = "queued"
+
+
+@dataclass(frozen=True, slots=True)
+class Running:
+    created: float
+    started: float
+    state: Literal["running"] = "running"
+
+
+@dataclass(frozen=True, slots=True)
+class Done[T]:
+    created: float
+    started: float
+    finished: float
+    result: T
+    state: Literal["done"] = "done"
+
+
+@dataclass(frozen=True, slots=True)
+class Failed:
+    created: float
+    started: float
+    finished: float
+    error: str
+    state: Literal["error"] = "error"
+
+
+type Job[T] = Queued | Running | Done[T] | Failed
+
+
+class ThreadJobQueue[T]:
+    """At most `max_concurrency` jobs run at once; the rest wait as `Queued`. A finished
+    job is forgotten `ttl_seconds` after it ends (0 keeps it)."""
+
+    def __init__(self, ttl_seconds: float = 0, max_concurrency: int = 1) -> None:
         self.ttl_seconds = ttl_seconds
-        # Bound concurrent work: every submit used to spawn an unbounded worker
-        # thread, so back-to-back finals ran several ~GB 300-dpi renders at once and
-        # could OOM the operator's machine (red-team). Excess jobs stay "queued"
-        # until a slot frees -- same states, no API change.
         self.max_concurrency = max(1, max_concurrency)
         self._slots = threading.Semaphore(self.max_concurrency)
+        self._lock = threading.Lock()
+        self._jobs: dict[str, Job[T]] = {}
+        self._progress: dict[str, str] = {}
 
-    def _evict_expired_locked(self):
+    def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> str:
+        jid, created = uuid.uuid4().hex, time.time()
+        with self._lock:
+            self._forget_expired()
+            self._jobs[jid] = Queued(created)
+        log.info("event=job.submit jid=%s", jid)
+        threading.Thread(target=self._run, args=(jid, created, lambda: fn(*args, **kwargs)),
+                         daemon=True).start()
+        return jid
+
+    def _run(self, jid: str, created: float, work: Callable[[], T]) -> None:
+        with self._slots:
+            started = time.time()
+            self._set(jid, Running(created, started))
+            try:
+                result = work()
+            except Exception as ex:         # a failed job is a state, not a crash
+                log.exception("event=job.error jid=%s", jid)
+                self._set(jid, Failed(created, started, time.time(), f"{type(ex).__name__}: {ex}"))
+                return
+            self._set(jid, Done(created, started, time.time(), result))
+            log.info("event=job.done jid=%s ms=%d", jid, (time.time() - started) * 1000)
+
+    def _set(self, jid: str, job: Job[T]) -> None:
+        with self._lock:
+            self._jobs[jid] = job
+
+    def _forget_expired(self) -> None:
         if not self.ttl_seconds:
             return
         cutoff = time.time() - self.ttl_seconds
-        stale = [j for j, r in self._jobs.items()
-                 if r["state"] in ("done", "error") and (r.get("finished") or 0) < cutoff]
-        for j in stale:
-            del self._jobs[j]
-        if stale:
-            log.info("event=jobs.evict removed=%d ttl_s=%s", len(stale), self.ttl_seconds)
-
-    def submit(self, fn, *args, **kwargs) -> str:
-        jid = uuid.uuid4().hex
-        with self._lock:
-            self._evict_expired_locked()
-            self._jobs[jid] = {"state": "queued", "result": None, "error": None,
-                               "created": time.time(), "started": None,
-                               "finished": None, "progress": None}
-        log.info("event=job.submit jid=%s", jid)
-
-        def run():
-            with self._slots:              # stay "queued" until a render slot frees
-                t0 = time.time()
-                with self._lock:
-                    self._jobs[jid]["state"] = "running"
-                    self._jobs[jid]["started"] = t0
-                try:
-                    result = fn(*args, **kwargs)
-                    with self._lock:
-                        self._jobs[jid].update(state="done", result=result,
-                                               finished=time.time())
-                    log.info("event=job.done jid=%s ms=%d", jid,
-                             int((time.time() - t0) * 1000))
-                except Exception as ex:       # surface failures as job state, not a crash
-                    with self._lock:
-                        self._jobs[jid].update(state="error",
-                                               error=f"{type(ex).__name__}: {ex}",
-                                               finished=time.time())
-                    # log with traceback to the logger (not vanishing stdout) so a
-                    # failed client render is diagnosable (red-team V1-11).
-                    log.exception("event=job.error jid=%s", jid)
-
-        threading.Thread(target=run, daemon=True).start()
-        return jid
+        for jid, job in list(self._jobs.items()):
+            if isinstance(job, Done | Failed) and job.finished < cutoff:
+                del self._jobs[jid]
+                self._progress.pop(jid, None)
 
     def set_progress(self, jid: str, text: str) -> None:
-        """Worker-updated one-line status for long jobs (region builds). Unknown jid
-        is a no-op: the record may have been TTL-evicted mid-build."""
         with self._lock:
             if jid in self._jobs:
-                self._jobs[jid]["progress"] = text
+                self._progress[jid] = text
 
-    def status(self, jid: str) -> dict:
-        with self._lock:
-            if jid not in self._jobs:
-                raise KeyError(jid)
-            return dict(self._jobs[jid])
+    def progress(self, jid: str) -> str | None:
+        return self._progress.get(jid)
 
-    def snapshot(self) -> list[dict]:
-        """Every job record, newest first, for the debug route. A copy, taken under
-        the lock. `result` is left out: it can be a large blob key or any object, and
-        a debug reader needs the state, not the payload."""
+    def status(self, jid: str) -> Job[T]:
+        """The job now. KeyError when it is unknown or forgotten."""
         with self._lock:
-            rows = [{"jid": j, "state": r["state"], "error": r["error"],
-                     "progress": r["progress"], "created": r["created"],
-                     "started": r.get("started"), "finished": r["finished"]}
-                    for j, r in self._jobs.items()]
-        rows.sort(key=lambda r: r["created"], reverse=True)
-        return rows
+            return self._jobs[jid]
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        """Every job, newest first, without its result: that can be any object."""
+        with self._lock:
+            jobs = sorted(self._jobs.items(), key=lambda row: row[1].created, reverse=True)
+            return [{"jid": jid, "state": job.state, "created": job.created,
+                     "started": getattr(job, "started", None),
+                     "finished": getattr(job, "finished", None),
+                     "error": getattr(job, "error", None),
+                     "progress": self._progress.get(jid)} for jid, job in jobs]

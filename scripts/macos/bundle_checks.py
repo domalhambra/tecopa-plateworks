@@ -25,7 +25,7 @@ from pathlib import Path
 
 ENGINE_PATHS = ("app", "config", "region_prep.py", "scripts/order.py",
                 "scripts/build_labels.py", "scripts/dem_coverage.py",
-                "scripts/bake_playa.py", "scripts/render_mockups.py",
+                "scripts/bake_playa.py",
                 "scripts/verify_regions.py", "scripts/pack_region.py")
 FONT_SUFFIXES = (".otf", ".ttf", ".ttc", ".otc", ".dfont", ".woff", ".woff2")
 MACHO_MAGICS = frozenset({b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",

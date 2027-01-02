@@ -6,7 +6,7 @@ import * as jobs from './jobs.js';
 import * as api from './api.js';
 import { $, toast, saveBlob } from './ui.js';
 
-const KIND_ICON = { final: '▣', bundle: '▤', film: '▷', mockup: '◱', reprint: '↺', render: '⇩' };
+const KIND_ICON = { final: '▣', bundle: '▤', film: '▷', reprint: '↺', render: '⇩' };
 
 export function initExports() {
   jobs.subscribe(render);

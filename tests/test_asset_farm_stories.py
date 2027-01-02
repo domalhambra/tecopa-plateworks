@@ -23,7 +23,7 @@ from app.ingest import Track
 from app.orderspec import ORDER_LOOK
 from app.regions import Region
 from app import render
-from app.render import TRACK_INK
+from app.route import TRACK_INK
 import scripts.render_asset_farm as farm
 from scripts import story_config
 from scripts.story_config import StoryError
@@ -537,10 +537,11 @@ def test_a_story_plates_editions_span_three_calendar_years(tmp_path, monkeypatch
     assert ed3.track_days == days[:2] + ["2025-05-12", "2025-06-13",
                                          "2026-07-14", "2026-08-15"]
     assert {d[:4] for d in ed3.track_days} == {"2024", "2025", "2026"}
+    from app import furniture
     # what the cartouche prints: no edition line on Edition 1, then the edition and its years
-    assert "EDITION" not in render._stats_line(ed1, DPI)
-    assert render._stats_line(ed2, DPI).startswith("EDITION 2 · 2024–2025")
-    assert render._stats_line(ed3, DPI).startswith("EDITION 3 · 2024–2026")
+    assert "EDITION" not in furniture.stats_line(ed1)
+    assert furniture.stats_line(ed2).startswith("EDITION 2 · 2024–2025")
+    assert furniture.stats_line(ed3).startswith("EDITION 3 · 2024–2026")
 
 
 def test_a_plate_with_no_story_keeps_every_day_in_every_edition(tmp_path, monkeypatch):

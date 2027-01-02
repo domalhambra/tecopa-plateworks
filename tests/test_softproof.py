@@ -14,8 +14,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def test_main_still_embeds_the_same_profile_bytes():
-    from app import main
-    assert main.SRGB_PROFILE == icc.srgb_profile()
+    from app import delivery
+    assert delivery.SRGB_PROFILE == icc.srgb_profile()
 
 
 def test_icc_does_not_import_main():

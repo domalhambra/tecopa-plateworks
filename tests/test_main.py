@@ -326,65 +326,6 @@ def test_style_knobs_stamped_through_endpoint():
     assert c.post("/api/proof", data={**data, "soft_light": 1.5}).status_code == 422
     assert c.post("/api/proof", data={**data, "haze_strength": -0.2}).status_code == 422
 
-def test_a_proof_takes_the_viewshed_form_field():
-    # the wash is a picture decision, so it rides the stamped spec (invariant 1): a sent
-    # value lands there, an omitted field is off, and a value past the bound is a 422.
-    from app import session as sess_mod
-    c = _client(); j = _upload(c)
-    data = {"session_id": j["session"], **_crop(j, km_wide=30.0), "print_w": 9, "print_h": 12}
-    assert c.post("/api/proof", data={**data, "viewshed": 0.6}).status_code == 200
-    assert sess_mod.get(j["session"])["spec"].viewshed == 0.6
-    assert c.post("/api/proof", data=data).status_code == 200
-    assert sess_mod.get(j["session"])["spec"].viewshed == 0.0
-    assert c.post("/api/proof", data={**data, "viewshed": 1.5}).status_code == 422
-    assert c.post("/api/proof", data={**data, "viewshed": -0.1}).status_code == 422
-
-
-def _many_marks(session_id, n):
-    """Put n real marks (waypoints) on the session, inside the plate, as an accumulated
-    session holds them. The sample track's own density spots stay."""
-    from app import session as sess_mod
-    b = json.load(open(os.path.join(REGION_DIR, "region.json")))["bounds"]
-    cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-    marks = [{"x": cx + (i % 50) * 40.0, "y": cy + (i // 50) * 40.0, "weight": 3,
-              "label": f"M{i}", "icon": "dot", "mark": True} for i in range(n)]
-    st = sess_mod.get(session_id)
-    sess_mod.update(session_id, hotspots=list(st["hotspots"]) + marks)
-
-
-def test_a_proof_with_the_wash_on_refuses_more_marks_than_the_manifest_door_allows(monkeypatch):
-    # a session adds waypoints upload by upload and nothing bounds it outside the manifest
-    # door, and 5,000 marks took 90 s cold with no message. The proof says so in a sentence
-    # that names the count and the limit, and no mark is dropped to make it fit.
-    from app import main as main_mod, provenance, session as sess_mod
-    c = _client(); j = _upload(c)
-    limit = provenance.MAX_MANIFEST_HOTSPOTS
-    _many_marks(j["session"], limit + 1)
-    held = len(sess_mod.get(j["session"])["hotspots"])
-    painted = []
-    monkeypatch.setattr(main_mod.render, "rasterize",
-                        lambda spec, **kw: painted.append(spec) or Image.new("RGB", (8, 8)))
-    data = {"session_id": j["session"], **_crop(j, km_wide=30.0), "print_w": 9, "print_h": 12}
-    r = c.post("/api/proof", data={**data, "viewshed": 0.6})
-    assert r.status_code == 422
-    detail = r.json()["detail"]
-    assert f"{limit + 1:,}" in detail and f"{limit:,}" in detail, detail
-    # it names steps the studio has: a new poster from fewer files, or the wash off. The
-    # studio has no control that removes a mark, so the sentence must not offer one.
-    assert "Start a new poster from fewer files" in detail and "turn the wash off" in detail
-    assert "Remove some marks" not in detail
-    assert painted == []                                   # refused before any paint
-    assert len(sess_mod.get(j["session"])["hotspots"]) == held   # nothing dropped
-    # with the wash off, nothing changes: the same marks proof as they always did
-    assert c.post("/api/proof", data=data).status_code == 200
-    assert len(painted) == 1 and painted[0].viewshed == 0.0
-    # the limit itself is allowed
-    c2 = _client(); j2 = _upload(c2)
-    _many_marks(j2["session"], limit)
-    data2 = {"session_id": j2["session"], **_crop(j2, km_wide=30.0), "print_w": 9, "print_h": 12}
-    assert c2.post("/api/proof", data={**data2, "viewshed": 0.6}).status_code == 200
-
-
 def test_track_days_stamped_through_endpoint():
     # journey grouping is a rendering-semantics contract: the spec stamped by the
     # endpoint must carry the per-track days ingest parsed (a mutation dropping
@@ -425,7 +366,7 @@ def test_job_result_409_while_running_and_404_when_expired():
     assert c.get(f"/api/jobs/{slow}/result").status_code == 409   # not done yet
     gone = QUEUE.submit(lambda: "nonexistent/blob.png")           # done, blob missing
     for _ in range(200):
-        if QUEUE.status(gone)["state"] == "done":
+        if QUEUE.status(gone).state == "done":
             break
         time.sleep(0.02)
     assert c.get(f"/api/jobs/{gone}/result").status_code == 404   # result expired
@@ -524,7 +465,8 @@ def test_final_blob_seam_srgb_and_dpi():
     r = c.post("/api/final", data={"session_id": j["session"]})
     assert r.status_code == 200
     assert not os.path.exists(os.path.join(REGION_DIR, f"final_{j['session']}.png"))
-    from app.main import BLOBS, download_name
+    from app.delivery import name as download_name
+    from app.main import BLOBS
     from app import session as sess_mod
     # the key's basename is the self-documenting download name (pure spec function)
     assert BLOBS.exists(
@@ -618,15 +560,15 @@ def test_auto_docs_are_switched_off():
 def test_a_huge_integer_is_not_a_finite_coordinate():
     """A hotspot x of 400 digits in a crafted file made /api/continue answer 500:
     math.isfinite raises OverflowError on an integer no float can hold."""
-    from app import main
-    assert main._finite_num(10 ** 400) is False and main._finite_num(-(10 ** 400)) is False
-    assert main._finite_num(3) and main._finite_num(2.5) and main._finite_num(-0.0)
+    from app.spec import finite_number
+    assert finite_number(10 ** 400) is False and finite_number(-(10 ** 400)) is False
+    assert finite_number(3) and finite_number(2.5) and finite_number(-0.0)
     for bad in (True, None, "3", float("nan"), float("inf"), [1]):
-        assert main._finite_num(bad) is False
+        assert finite_number(bad) is False
 
 
 
-# ---- waypoints: left out and off the plate are counted, never silent (viewshed wash) ----
+# ---- waypoints: left out and off the plate are counted, never silent ----
 
 def _gpx_with_waypoints(wpts):
     """The sample track's neighbourhood plus <wpt>s, each (lon, lat, name)."""

@@ -59,7 +59,8 @@ def test_proof_track_treatment_is_a_faithful_scale_of_final():
     # final's. Whole-image MAD is dominated by terrain and cannot see this, so the
     # comparison is masked to the TRACK CORRIDOR (where the regression lives).
     # Two coincident distinct-day tracks exercise the worn-width path across DPIs.
-    from app import render as render_mod
+    from app import route
+    from app.canvas import Canvas
     cfg = _cfg(); bx = cfg["bounds"]
     cx = (bx[0]+bx[2])/2; cy = (bx[1]+bx[3])/2
     crop = (cx-13500, cy-18000, cx+13500, cy+18000)
@@ -74,7 +75,7 @@ def test_proof_track_treatment_is_a_faithful_scale_of_final():
     final = rasterize(spec, dpi=300, region_dir=REGION_DIR, hydro=no_water)
     final_ds = final.resize(proof.size, Image.LANCZOS)
     w, h = proof.size
-    corridor = render_mod._coverage(spec, w, h, width_px=12) > 0    # line + halo + slack
+    corridor = route.coverage(Canvas(crop, w, h, 96), spec.tracks, route.journeys(spec), 12) > 0    # line + halo + slack
     diff = np.abs(np.asarray(proof, np.float32) - np.asarray(final_ds, np.float32))
     mad = diff[corridor].mean()
     # calibrated on the real DEM: the physical-unit treatment measures 14.75 here;
@@ -85,17 +86,17 @@ def test_proof_track_treatment_is_a_faithful_scale_of_final():
 def test_terrain_depth_scale_keying():
     # the depth strength is a pure function of the DPI-independent map scale: off at
     # county scale (where every other relief test renders), full at corridor scale.
-    from app.render import _terrain_depth
+    from app.terrain import depth
     def mk(crop_w_m, print_w, td=1.0):
         return CompositionSpec(region_id="x", crs="EPSG:32611",
                                crop=(0, 0, crop_w_m, crop_w_m * 2 / 3),
                                print_w_in=print_w, print_h_in=print_w * 2 / 3,
                                native_resolution_m=30, tracks=[], hotspots=[],
                                seed=7, terrain_depth=td)
-    assert _terrain_depth(mk(27000, 9)) == 0.0        # ~1:118k -> no-op
-    assert _terrain_depth(mk(437000, 36)) == 1.0      # ~1:478k -> full
-    assert abs(_terrain_depth(mk(437000, 36, td=0.5)) - 0.5) < 1e-9
-    assert _terrain_depth(mk(437000, 36, td=0.0)) == 0.0   # client can force it off
+    assert depth(mk(27000, 9)) == 0.0        # ~1:118k -> no-op
+    assert depth(mk(437000, 36)) == 1.0      # ~1:478k -> full
+    assert abs(depth(mk(437000, 36, td=0.5)) - 0.5) < 1e-9
+    assert depth(mk(437000, 36, td=0.0)) == 0.0   # client can force it off
 
 def test_terrain_depth_changes_relief_at_corridor_scale():
     # end-to-end: a corridor-scale render with the depth pass on differs from the same
@@ -118,11 +119,11 @@ def test_terrain_depth_changes_relief_at_corridor_scale():
 def test_shadow_res_m_is_dpi_independent():
     # the shadow working grid is a pure function of the spec (96 samples per print
     # inch), never the render DPI -- proof and final ray-march the same terrain.
-    from app.render import _shadow_res_m
+    from app.terrain import shadow_res_m
     spec = CompositionSpec(region_id="x", crs="EPSG:32611",
                            crop=(0, 0, 86400, 57600), print_w_in=24, print_h_in=16,
                            native_resolution_m=10, tracks=[], hotspots=[], seed=7)
-    assert abs(_shadow_res_m(spec) - 86400 / (24 * 96)) < 1e-9   # 37.5 m/sample
+    assert abs(shadow_res_m(spec) - 86400 / (24 * 96)) < 1e-9   # 37.5 m/sample
     # no dpi anywhere in the function: same value regardless of render size
 
 def test_shadow_strength_changes_the_render():
@@ -155,7 +156,7 @@ def test_rasterize_composites_terminus_pins():
                            compass=False)   # the rose's ground disc would cover the probe
     img = rasterize(spec, dpi=96, region_dir=REGION_DIR, hydro={"lakes": [], "rivers": []})
     out = np.asarray(img).astype(int)
-    from app.render import TERMINUS_INK
+    from app.route import TERMINUS_INK
     # start point (crop[0]+3000, crop[1]+3000) -> px (96, 1056) at 9x12 @ 96 dpi
     patch = out[1056-8:1056+8, 96-8:96+8]
     d = np.linalg.norm(patch - np.array(TERMINUS_INK), axis=2)
@@ -173,7 +174,7 @@ def test_water_fills_lake_area():
     dry = rasterize(spec, dpi=96, region_dir=REGION_DIR, hydro={"lakes": [], "rivers": []})
     wet = rasterize(spec, dpi=96, region_dir=REGION_DIR,
                     hydro={"lakes": [{"coords": lake, "name": "L"}], "rivers": []})
-    from app.render import WATER_FILL
+    from app.water import WATER_FILL
     a = np.asarray(dry); b = np.asarray(wet)
     assert not np.array_equal(a, b)                       # water changed the image
     px = b[wet.size[1] // 2, wet.size[0] // 2]            # centre of the lake

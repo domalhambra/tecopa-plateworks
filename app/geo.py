@@ -39,7 +39,7 @@ def crop_px_to_crs_window(region: RegionGeo, x0, y0, x1, y1):
     return (ax, ay, bx, by)
 
 
-def refit_crop_aspect(crop, aspect, bounds, floor_w=0.0):
+def refit_crop_aspect(crop, aspect, bounds, floor_w=0.0) -> tuple[float, float, float, float]:
     """Re-fit a CRS crop window to a new width/height aspect, preserving its center
     and (roughly) its area, clamped inside `bounds` -- the server-side twin of the
     Frame step's refitForSize (canvas.js), used when one accepted composition is

@@ -295,7 +295,7 @@ def _waypoint_hotspot(region, lon, lat, name, sym):
     # weight seeds the marker's presence; waypoints are explicit, so give them a solid
     # (but not dominating) default so they read as pins in the marker layer.
     # `mark` says a person put this here on purpose, whether or not they named it
-    # (app.marks.is_mark); a machine-made density spot never carries it.
+    # (app.upload.is_mark); a machine-made density spot never carries it.
     return {"x": float(x), "y": float(y), "weight": 3,
             "label": label, "icon": _sym_to_icon(sym), "mark": True}
 
@@ -357,13 +357,6 @@ def scan_waypoints(data: bytes, region: RegionGeo,
     for w in gpx.waypoints:
         take(w.longitude, w.latitude, w.name, w.symbol)
     return WaypointScan(spots, over_cap)
-
-
-def load_waypoints(data: bytes, region: RegionGeo,
-                   filename: str | None = None) -> list[dict]:
-    """The waypoints scan_waypoints keeps, as a plain list. Callers that need the
-    count left out over MAX_WAYPOINTS call scan_waypoints."""
-    return scan_waypoints(data, region, filename).spots
 
 
 def lonlat_extent(payloads) -> dict:

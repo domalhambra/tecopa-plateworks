@@ -36,7 +36,11 @@ useless for judging a poster by eye. Build the real DEM first (see "Build a new 
 2. Full suite: `.venv/bin/python -m pytest -n auto -q`. It renders real posters and
    films, about three minutes on the Mac. Run it before every push to `main`.
    GitHub Actions is off for this repo, so nothing runs it for you.
-3. Compare the failure set, not the totals. Totals move with every feature. The
+3. Lint and types: `scripts/lint.sh`, before any claim of done. Install its two tools
+   once: `.venv/bin/pip install ruff==0.17.8 mypy==2.5.0`. The rules are in
+   `pyproject.toml`. A module on its LEGACY list is not checked yet: take it off when
+   you rewrite it, and never add one.
+4. Compare the failure set, not the totals. Totals move with every feature. The
    suite has no known Mac-only failure. `test_mp4_twin_is_tagged_bt709` failed on the
    Mac until 2026-09-24. The one `imageio-ffmpeg` pin ships ffmpeg 7.1 on macOS and
    7.0.2 on Linux. From 7.1 the encoder reads colour tags from the frames, not the
@@ -47,8 +51,8 @@ useless for judging a poster by eye. Build the real DEM first (see "Build a new 
    missing DEM, so on the Mac they rendered real terrain against thresholds tuned on
    the synthetic surface. They now render from `synthetic_region()` in
    `tests/conftest.py` and pass on both hosts.
-4. Confirm any new failure against a clean checkout before chasing it. Most are the host.
-5. A test that passes only on a synthetic plate tests the host, not the code. Two went
+5. Confirm any new failure against a clean checkout before chasing it. Most are the host.
+6. A test that passes only on a synthetic plate tests the host, not the code. Two went
    red the moment a real DEM returned (commits `c81ca51`, `5c22096`), and seven more
    ran on real terrain on the Mac for weeks. Construct the condition a test needs. Do
    not inherit it from the ambient plate: use `synthetic_region("<id>")`.
@@ -65,7 +69,7 @@ pull pairs a new `region.json` with the old local DEM. This recurs.
 1. After any pull that touched `regions/`, run `.venv/bin/python scripts/verify_regions.py`.
    It prints a geometry row per plate. Run it inside `.venv`: without the render stack the
    geometry row degrades to `skip`. `ORPHAN` is the one verdict that needs this repair. Until then every render verb answers 503 with the drift named
-   (`_ready_or_503` in `app/main.py`, no override), and the asset farm skips the plate.
+   (`ready` in `app/regions.py`, no override), and the asset farm skips the plate.
 2. In `.venv-prep`, call `region_prep.build_dem_cog` with a plan from
    `region_prep.plan_build`. Do not call `region_prep.main`: it refetches NHD and NLCD
    too, and upstream drift turns a restoration into a new plate version.
@@ -202,10 +206,6 @@ approval, `finish`, the printer.
    reader ignores any other key, so a misspelled key is lost without a word. An order
    with photos also takes `band_side`: `"top"` (the default) or `"bottom"`, the end of
    the sheet the photo band takes when the order uses a band. The studio can change it.
-   An order that asks for the wash also takes `viewshed`: `true` (a strength of 0.6) or a
-   number from 0 to 1. `false`, 0 or no key is off, and the order prints as it always
-   did. Anything else, `"yes"` among it, stops the order with the key named. Read
-   "An order's wash" below before you set it.
 3. To let the client choose a size, run the preview before Prepare:
    `.venv/bin/python scripts/order.py preview "<folder>"`. It needs the tracks in `in/`
    and the `title`. It does not use `size`, `orientation` or `gap`, but a wrong value
@@ -229,9 +229,6 @@ approval, `finish`, the printer.
      `<folder>/out/preview/<title>-preview.pdf`, where `<title>` is the title as a
      slug. Page 1 shows every offered size on one wall at one scale. Then each size
      has a page with its name, its hung size and its price.
-   - With `viewshed` set, it draws each offered size twice (see "An order's wash"): the
-     map as it is, and the map with the order's waypoints and the wash. Each size page of
-     the PDF shows the two side by side, and the email says so.
    - It writes `<folder>/out/preview/email.txt`, the email to the client: a line for
      each offered size and a last line for the digital poster, each with its price,
      its shipping and its Payment Link ending in `?client_reference_id=TP-26-001`, then
@@ -711,7 +708,7 @@ resolution." There is no fitted-copy fallback. When the manifest passes the budg
 with no photo in it, Finish prints anyway: see step 15 of Run an order.
 
 Every other file that carries a record with photos holds it to the same budget, with the
-same code (`_final_with_record` in `app/main.py`): the studio's own final (`/api/final`,
+same code (`with_record` in `app/delivery.py`): the studio's own final (`/api/final`,
 `/api/final/submit`), the time-lapse APNG (`/api/timelapse/submit`, `format=apng`, with
 its `animation` block counted in) and each device file of a wallpaper bundle
 (`/api/wallpapers/submit`). When the plain embedding does not fit, or does not read back,
@@ -725,84 +722,10 @@ own photos as they are and is not budgeted: it cannot make them smaller.
 
 Known limits:
 
-- The box outlines and the layout ignore High relief (oblique) displacement. The order
-  look has oblique 0.
 - On a panel set, the studio holds a box outline inside the sheet, not inside the panel.
   The renderer keeps the box in its panel.
 - A reframe made without a proof is lost when an edit flips the layout or moves the
   band's end. Render a proof after each reframe.
-
-### An order's wash
-
-Read `superpowers/specs/2026-11-01-viewshed-wash-design.md`, decisions 18 to 20, before
-you change it. The wash quiets the ground that none of a poster's marks can see. An order
-gets it only when you set `viewshed` in its `order.toml`. Nothing offers it to a customer:
-no intake form changes, and the preview email says nothing of it, until you set the key.
-
-How an order asks for it:
-
-1. A customer who wants it says so in a reply, in words like "show me the ground my pins
-   can see". Add `viewshed = true` to the order's `order.toml`, or a number from 0 to 1 for a
-   stronger or a weaker wash (`true` is 0.6). Set it before you open the order in the
-   studio. Once you have saved a spec in the studio, that saved spec decides what prints,
-   because the customer approves that spec. The key does not override it: change the key
-   afterwards and Prepare only warns (step 4). Change the wash in the studio.
-2. Run the preview again. Each offered size is drawn twice, as `work/preview/<size>.png`
-   and `work/preview/<size>-wash.png`. The second has the waypoints as pins and the wash.
-   The PDF shows both side by side on each size page, and the email has one more
-   paragraph. The preview report says `Wash: on at 0.6, 2 waypoints.` When the files hold
-   no waypoint it says so and draws no second map.
-
-   A photo has no place until Prepare gives it one, so the second map holds waypoints only.
-   With the key and photos in `in/`, the preview report adds a sentence: the wash will use
-   the photos as marks once Prepare places them. With waypoints too, it says the proof can
-   show more ground in sight than the second map does, and the email adds one paragraph
-   that says the same to the customer. With photos and no waypoint there is no second map:
-   the email says the proof will tone down the ground that cannot be seen from the photos,
-   and that the customer can ask for the plain map. The first picture of that wash is the
-   proof. Prepare's report says so too, in a `Wash marks:` line.
-
-   Send the customer the PDF and ask which one they want. If they want the plain map,
-   remove the key.
-3. Run Prepare. It reads the waypoints in the same step that reads the tracks, because
-   `order new` opens no file. They go into `state.json` as `waypoints`, hotspots in the
-   plate's projection, and the report has a `Waypoints:` line. The line reads from the spec
-   that prints, never from the key: `Waypoints: 2 read, 2 on the poster as pins, the wash
-   is on at 0.6`. The same waypoint in two files (two overlapping exports) is kept once,
-   and the line says how many copies were collapsed. The order's default spec carries the
-   waypoints as pins, ahead of the photos, with the strength in `viewshed`, and the approval
-   hash covers both: change a waypoint or the key, and the approval is void. A spec saved
-   in the studio keeps its own strength and pins, and the hash covers those.
-4. Read the warnings. `<n> waypoints are off the plate` names waypoints that draw no pin
-   and see no ground: none is removed, and the customer's file stays as it is. `<file>:
-   its waypoints could not be read` means that no waypoint of that file is on the poster.
-   `The saved studio spec prints ... order.toml asks for ...` means the key and a saved
-   studio spec disagree about the wash or its pins. Three cases: you took the key away, or
-   changed its number, after a save; or you set the key after a save made without it. The
-   saved spec still prints, and its approval stands. To print what the key asks for, change
-   the wash in the studio, save and approve again.
-5. Over 1,000 marks Prepare and the preview stop with `This order has <n> marks`, before
-   a plate is built, and write no proof. A mark is a waypoint or a photo, and a file with
-   more than 1,000 waypoints counts all of them. A waypoint that another file already holds
-   (within 1 m) is one mark. No mark is dropped for you. Ask the customer for a trimmed
-   file. `order new` only adds files: it never replaces or removes one, so no step of the
-   tool takes a file out of the count. Do it by hand:
-   - A trimmed file with a new name: run `order new` once to copy it into `in/`, then
-     delete the old file from `in/` yourself.
-   - A trimmed file with the old name: `order new` refuses it ("a different file of that
-     name is in in/ already"). Put it in `in/` yourself, in place of the old file.
-   - After you delete a file from `in/`, do not run `order new` again for that order. It
-     finds the file missing and copies the original back from `<job>/01_received/`.
-   - Run Prepare again. The count reads `in/` as it is.
-
-   Or remove the key, to print the order without the wash. In the studio the same limit
-   answers a proof with "Start a new poster from fewer files, or turn the wash off." The
-   studio has no control that removes one mark.
-
-Without the key an order reads no waypoint at all, so its default spec, its state and its
-pixels are what they were. A `state.json` from before waypoints has no `waypoints` key and
-works as it is. Taking the key away and running Prepare again clears the waypoints and
-their warnings.
 
 ### The test sheet
 
@@ -836,7 +759,7 @@ two corrections in the blockquote at the end of "The three moving parts" govern 
 they disagree.
 
 1. `app/spec.py`: the new field on `CompositionSpec`, with its pre-feature default.
-2. `app/render.py`: read it through `relief_extra`.
+2. Register a reader for it with `relief_extra`, in `app/relief.py`.
 3. Register the pass with `register_relief_pass` in `app/relief.py`, at its stage.
    `app/looks.py` is the shipped template.
 4. `app/static/controls.js`: one `CONTROLS` entry, so the inspector, palette, presets
@@ -851,16 +774,17 @@ they disagree.
    units, never pixels.
 2. `app/serialize.py` emits every field. `spec_from_json` drops unknown fields and
    defaults missing ones. Keep that read tolerance.
-3. `app/static/controls.js`: one `CONTROLS` entry. `tests/test_static_registry.py`
+3. `app/compose.py`: one line in `ProofForm`, under the field's own name.
+4. `app/static/controls.js`: one `CONTROLS` entry. `tests/test_static_registry.py`
    checks the registry and the HTML as text.
-4. `tests/test_spec.py` for the bound. The seven `manifest_*_v1.json` fixtures under
+5. `tests/test_spec.py` for the bound. The seven `manifest_*_v1.json` fixtures under
    `tests/fixtures/` must still load. `tests/test_provenance.py` reads three of them.
-   `tests/test_editions.py`, `tests/test_oblique.py`, `tests/test_timelapse.py` and
+   `tests/test_editions.py`, `tests/test_timelapse.py` and
    `tests/test_wallpaper_api.py` read the rest.
-5. A knob that reaches the terrain must miss `render.base_cache_key`. A furniture knob
+6. A knob that reaches the terrain must miss `cachekeys.ground`. A furniture knob
    must hit it. `tests/test_base_cache.py` and `tests/test_ink_cache.py` judge that.
    `photo_layout` and `photo_band_side` change the overlay only, so both sit in
-   `BASE_KEY_MASK_ALWAYS` and `INK_KEY_MASK_ALWAYS`. `tests/test_photo_spec.py` judges
+   `OFF_THE_ROUTE` in `app/cachekeys.py`, which both keys leave out. `tests/test_photo_spec.py` judges
    them and the hotspot keys `box`, `crop` and `source`.
 
 ## Change a panel set
@@ -882,19 +806,19 @@ gap strips included, and the cut drops the gap strips.
 2. The rules of a set: `validate` in `app/spec.py`. A set has four sheets for each gap:
    two or three panels, 22 in across or 17 in across. `validate` refuses any other
    sheet, a gap that is not exactly 0, 2 or 4, a bleed, and a wallpaper.
-3. Furniture: `_paint_overlays` in `app/render.py`. The title block, the compass, the
+3. Furniture: `overlays` in `app/render.py`. The title block, the compass, the
    scale bar and the elevation strip are drawn once, in panel 1. Each panel gets its
    own keyline, a panel mark such as `2 / 3` in its lower right corner, and the
-   watermark. `_furniture_scale` sizes the furniture of a set as one panel.
-4. Seams: `_label_keepout` in `app/render.py`. Each seam acts as a sheet edge. The
-   keep-out holds each gap strip and a band `GEO_EDGE_IN` wide on both sides of it,
+   watermark. `furniture.scale` sizes the furniture of a set as one panel.
+4. Seams: `sheet_keepout` in `app/placenames.py`. Each seam acts as a sheet edge. The
+   keep-out holds each gap strip and a band `EDGE_IN` wide on both sides of it,
    and each panel mark. A place name is not cut by a seam and is not drawn behind a
    gap strip. In smart placement, the leader line and the anchor dot of a name stay
    out of a seam band. A photo box and a marker label stay in the panel that holds
    their anchor. A marker label goes left of its marker when it does not fit on the right.
 5. The routes: `app/main.py`. `/api/proof` takes `panels` and `panel_gap`, and paints
-   each gap strip in the wall tone. A final and a reprint go through `_encode_delivery`:
-   one file for each panel, in a zip. `_refuse_set` answers 422 for a set on
+   each gap strip in the wall tone. A final and a reprint go through `delivery.package`:
+   one file for each panel, in a zip. `delivery.refuse_set` answers 422 for a set on
    `/api/timelapse/submit` (the film) and `/api/wallpapers/submit` (the wallpaper
    bundle), and for a reprint of a film file that claims a set.
 6. The zip: `<stem>_panels.zip` holds PNG panels and `<stem>_panels_pdf.zip` holds PDF
@@ -953,7 +877,7 @@ then bound the photo keys (`provenance.bound_photo_keys`: a hotspot's `box`, `cr
 `source`; a malformed key is dropped from its hotspot, never an error). Every
 new verb that turns an uploaded file into a spec goes through it. `/api/reprint/inspect`
 is the deliberate exception: it reads manifest fields only, and builds no spec.
-Nothing has checked those fields, so `main._inspect_fields` gives each one a type and a
+Nothing has checked those fields, so `reopen.InspectedManifest` gives each one a type and a
 fallback. Add a new key of the reply there, never as a raw read: NaN in one key made
 the whole reply a 500. `tests/test_panel_api.py` holds the hostile files.
 The zTXt keyword `trailprint` is frozen forever, and
@@ -998,7 +922,7 @@ holds each: three as text, and the Auto rule by a run of the function under node
   two single sizes re-fit the frame in place.
 - A set hides the bleed control and sends no bleed. The proof call sends `panels` and
   `panel_gap` only for a set.
-- A set stops the share kit, the film and the wall-art mockup with a message, before
+- A set stops the share kit and the film with a message, before
   anything is submitted. A new place that submits a job must decide what a set does.
 
 The final of a set downloads as one zip, and the library card of a panel file names
@@ -1110,9 +1034,6 @@ and `superpowers/specs/2026-11-05-native-mac-app-phase-2-window-orders-tooling-d
    sidebar draws on a material the capture cannot draw, so it shows blank. The Engine
    pane's doctor rows fail there, because the test host is not the app bundle.
 
-The old launcher (`scripts/macos/build_app.sh`, `guide.badwater.tecopa`) is retired by
-the app; its spec is superseded.
-
 ## Build the tecopa tool
 
 Only when the repo moves or the Swift code under `tools/tecopa/` changes.
@@ -1212,24 +1133,6 @@ A command is one `CatalogEntry`. The CLI and the MCP server both read the catalo
    tools as a literal, so change that count too.
 5. The tool holds no render logic, no coordinate math and no spec rule. It sends
    values to the engine unchanged and reports the engine's answer unchanged.
-
-## Render a hero plate
-
-Operator-only. Blender 4.2 LTS or newer is a separate install, found by `--blender`,
-`TECOPA_BLENDER`, or `PATH`. `.venv/bin/python scripts/hero_plate.py poster.png --samples 128`
-first to check the framing, then `--samples 512`. Minutes on Apple Silicon, hours on CPU.
-Cycles is a sampler, so the output is not deterministic and carries the source manifest
-unchanged.
-
-`check_supported` in `scripts/hero_plate.py` refuses three shapes of poster, because hero
-v1 renders the flat trim sheet only: a wallpaper spec, a spec with `bleed_in > 0`, and a
-spec with `oblique > 0`. Re-export the poster without bleed rather than working around it.
-It then re-asks `spec.validate` at the target dpi, before Cycles runs, so a rejected
-`--dpi` does not cost hours. The remaining flags are `--z` (vertical exaggeration), `--dpi`, `--out`, and
-`--allow-plate-mismatch`.
-
-`tests/test_hero_plate.py` judges it. Assessment:
-`superpowers/assessments/2026-08-10-blender-render-viability.md`.
 
 ## Record a decision or write a spec
 

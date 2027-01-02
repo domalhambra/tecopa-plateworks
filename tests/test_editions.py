@@ -108,18 +108,22 @@ def _spec(**kw):
     return CompositionSpec(**base)
 
 def test_stats_line_edition_one_has_no_edition_prefix():
-    line = render._stats_line(_spec(edition=1), 300)
+    from app import furniture
+    line = furniture.stats_line(_spec(edition=1))
     assert "EDITION" not in line
 
 def test_stats_line_edition_two_prepends_edition_and_year_span():
-    line = render._stats_line(
-        _spec(edition=3, track_days=["2024-06-01", "2026-07-04"]), 300)
+    from app import furniture
+    line = furniture.stats_line(
+        _spec(edition=3, track_days=["2024-06-01", "2026-07-04"]))
     assert line.startswith("EDITION 3 · 2024–2026")
 
 def test_year_span_single_year_and_undated():
-    assert render._year_span(_spec(track_days=["2024-06-01", "2024-09-01"])) == "2024"
-    assert render._year_span(_spec(track_days=[None, None])) == ""
-    line = render._stats_line(_spec(edition=2, track_days=[None]), 300)
+    from app import furniture
+    from app.spec import year_span
+    assert year_span(["2024-06-01", "2024-09-01"]) == "2024"
+    assert year_span([None, None]) == ""
+    line = furniture.stats_line(_spec(edition=2, track_days=[None]))
     assert line.startswith("EDITION 2") and "·" in line  # edition present, no year token
 
 
@@ -173,7 +177,7 @@ def test_bound_geometry_rejects_too_many_hotspots():
         provenance.bound_geometry(_spec(hotspots=spots))
 
 def test_a_manifest_of_1000_hotspots_is_accepted():
-    # a real collector can hold a thousand marks (the viewshed-wash design, decision 14);
+    # a real collector can hold a thousand marks;
     # the cap stays, so one past it is still refused.
     spot = {"x": 0.0, "y": 0.0, "weight": 1}
     provenance.bound_geometry(_spec(hotspots=[dict(spot) for _ in range(1000)]))
@@ -181,8 +185,8 @@ def test_a_manifest_of_1000_hotspots_is_accepted():
         provenance.bound_geometry(_spec(hotspots=[dict(spot) for _ in range(1001)]))
 
 def test_a_manifest_of_64_photo_hotspots_is_accepted_and_65_is_refused():
-    # each photo costs real drawing work (decode, framed and blurred paste) that the
-    # wash's budget does not cover, so photos keep the old total cap of 64.
+    # each photo costs real drawing work (decode, framed and blurred paste) that a
+    # plain mark does not, so photos keep the old total cap of 64.
     def spots(n):
         return [{"x": 0.0, "y": 0.0, "weight": 1, "photo": "data:image/jpeg;base64,AAAA"}
                 for _ in range(n)]
@@ -379,9 +383,8 @@ _ROUND_TRIP_SKIP = {"edition", "crop"}
 _NOT_IN_PROOF_FORM = {"session_id", "x0", "y0", "x1", "y1", "sun_hour"}
 
 def _proof_params():
-    import inspect
-    from app import main
-    return set(inspect.signature(main.proof).parameters)
+    from app.compose import ProofForm
+    return set(ProofForm.names())
 
 def _as_form(proof_form):
     """proof_form the way a multipart form sends it: a boolean is "true"/"false"."""
@@ -428,11 +431,11 @@ def test_proof_form_restores_a_styled_poster():
               "track_width_pt": 3.4, "track_halo": 0.4, "track_color": "#4a6936",
               "marker_size_in": 0.31, "marker_ring": 0.12, "photo_style": "polaroid",
               "furniture_scale": 1.2, "terrain_depth": 0.8, "shadow_strength": 0.3,
-              "oblique": 0.35, "soft_light": 0.4, "haze_strength": 0.25,
+              "soft_light": 0.4, "haze_strength": 0.25,
               "water_depth": 0.5, "dry_lakes": "true", "golden_strength": 0.4,
               "profile": "true", "profile_height_in": 1.1,
               "track_color_by": "elevation", "label_place": "anchor",
-              "track_weave": "false", "viewshed": 0.6}
+              "track_weave": "false"}
     first, second, cont = _proof_form_round_trip(c, **styled)
     # the first proof really left the defaults: a default-only round trip proves nothing
     plain = _spec()
@@ -440,17 +443,15 @@ def test_proof_form_restores_a_styled_poster():
                          "compass", "biome", "labels", "track_width_pt", "track_halo",
                          "track_rgb", "marker_diameter_in", "marker_ring",
                          "photo_frame_style", "furniture_scale", "terrain_depth",
-                         "shadow_strength", "oblique", "soft_light", "haze_strength",
+                         "shadow_strength", "soft_light", "haze_strength",
                          "water_depth", "dry_lakes", "golden_strength", "profile",
-                         "profile_height_in", "track_color_by", "viewshed")
+                         "profile_height_in", "track_color_by")
              if getattr(first, n) != getattr(plain, n)}
-    assert len(moved) == 27, moved
+    assert len(moved) == 25, moved
     # these two leave the FORM defaults ("smart", true), which are not the spec's
     assert first.label_place == "anchor" and first.track_weave is False
     _assert_same_picture(first, second)
     form = cont["proof_form"]
-    # the wash comes back both ways: as the form field, and as the studio's own prefill
-    assert form["viewshed"] == 0.6 and cont["prefill"]["style"]["viewshed"] == 0.6
     assert form["track_color"] == "#4a6936"       # the #rrggbb string the form takes
     assert form["contours"] is True and form["compass"] is False   # JSON booleans
     assert form["output"] == "print" and form["light_mode"] == "archival"
@@ -509,10 +510,10 @@ def test_proof_form_keys_are_proof_route_parameters():
     # misspelled key would silently lose a picture decision) -- and, between a
     # journey-light print and a custom device, every form field the route reads is
     # named, so a field added to the route cannot be forgotten here.
-    from app import main
+    from app import reopen
     params = _proof_params()
     wp = wallpaper.custom_preset(1600, 900, 120.0).spec_fields()
-    forms = [main._proof_form_for(s) for s in (
+    forms = [reopen.proof_form(s) for s in (
         _spec(),
         _spec(light_mode="journey", sun_azimuth_deg=250.0, sun_altitude_deg=20.0),
         _spec(**wp))]
@@ -526,17 +527,17 @@ def test_proof_form_keys_are_proof_route_parameters():
 def test_proof_form_makes_each_value_of_a_crafted_spec_a_form_scalar():
     # the spec comes out of an uploaded file, and validate() still lets these through:
     # a title that is not a string, a bool in a number field, a journey with no sun
-    from app import main
-    form = main._proof_form_for(_spec(title_text=["x", "y"], oblique=True,
-                                      track_width_pt=True, light_mode="journey",
-                                      sun_azimuth_deg=None, sun_altitude_deg=None))
+    from app import reopen
+    form = reopen.proof_form(_spec(title_text=["x", "y"], soft_light=True,
+                                   track_width_pt=True, light_mode="journey",
+                                   sun_azimuth_deg=None, sun_altitude_deg=None))
     assert form["title"] == "-"
-    assert form["oblique"] == 1.0 and type(form["oblique"]) is float
+    assert form["soft_light"] == 1.0 and type(form["soft_light"]) is float
     assert type(form["track_width_pt"]) is float
     assert "sun_azimuth_deg" not in form and "sun_altitude_deg" not in form
     assert all(isinstance(v, (str, bool, int, float)) for v in form.values())
     # a title of spaces would regrow the region name at the next proof
-    assert main._proof_form_for(_spec(title_text="   "))["title"] == "-"
+    assert reopen.proof_form(_spec(title_text="   "))["title"] == "-"
 
 
 # ---- endpoint: hostile manifests (the untrusted-input surface) ----
@@ -567,8 +568,8 @@ _WRONG_TYPES = [
     ("crop", ["a", "b", "c", "d"]), ("crop", [1.0, 2.0, 3.0]), ("crop", "abcd"),
     ("crop", None), ("crop", [0.0, 0.0, True, 1.0]),
     # a JSON true is an int in Python, so it passed every range check as 1
-    ("oblique", True), ("track_width_pt", True), ("soft_light", False),
-    ("oblique", "0.5"), ("terrain_depth", None), ("track_max_darken", "x"),
+    ("haze_strength", True), ("track_width_pt", True), ("soft_light", False),
+    ("shadow_strength", "0.5"), ("terrain_depth", None), ("track_max_darken", "x"),
     ("grain_strength", None), ("photo_box_in", {}), ("title_pt", "big"),
     ("label_pt", [9]), ("grain_cell_in", "0.01"),
     ("seed", "7"), ("seed", 7.5), ("seed", True),
@@ -787,7 +788,8 @@ def test_track_key_survives_the_spec_json_round_trip():
     # the cross-edition guarantee: a track rebuilt from a serialized spec (what
     # /api/continue does) hashes identically to the freshly-parsed original, so re-dropping
     # last year's GPX onto a continued poster dedups.
-    from app.main import _track_key, REGIONS
+    from app.main import REGIONS
+    from app.upload import track_key as _track_key
     from app.ingest import Track, load_tracks
     tracks = load_tracks(_A(), REGIONS["lassen_ca"].geo)
     assert tracks
@@ -839,7 +841,23 @@ def test_continue_then_reexport_dedups_across_editions():
     assert len(j["tracks"]) == 2                         # edition-1 track + the new one
 
 
-# ---- the manifest door at the cap, at the route level (viewshed wash, decision 14) ----
+# ---- a file that used a retired look ----
+
+def test_a_poster_made_with_a_retired_look_still_opens_and_reprints_without_it():
+    """High relief and the unseen-ground wash are gone. A file that holds their fields
+    opens, drops them, and reprints as the plain sheet."""
+    from app import provenance
+    m = json.load(open("tests/fixtures/manifest_oblique_v1.json"))
+    assert m["spec"]["oblique"] == 0.55
+    m["spec"]["viewshed"] = 0.6
+    spec = provenance.spec_from_manifest(m)
+    assert not hasattr(spec, "oblique") and not hasattr(spec, "viewshed")
+    r = _client().post("/api/reprint", files={"file": ("old.png", _embed(m), "image/png")})
+    assert r.status_code == 200, r.text
+    assert Image.open(io.BytesIO(r.content)).size == (9 * 300, 12 * 300)
+
+
+# ---- the manifest door at the cap, at the route level ----
 
 def _manifest_of_marks(n):
     """The frozen v1 manifest with n unnamed waypoints (`mark: true`) inside its crop."""

@@ -15,7 +15,7 @@ them. If the product didn't render it, a mockup can't show it.
 DETERMINISM (the pack_region posture): no wall clock, no RNG -- the same input file
 yields byte-identical outputs on a given host. JPEGs pin quality/subsampling (the
 provenance._encode_photo precedent); MP4s ride timelapse._mp4_stream's bitexact
-invocation. The caption placard uses the engine's own font chain (render._font), so
+invocation. The caption placard uses the engine's own font chain (fonts.font), so
 it reads in the poster's face and shares the poster's one cross-host caveat -- the
 installed display face -- and nothing more. These are share-class assets: no manifest
 aboard, by construction.
@@ -328,11 +328,11 @@ def _shadow_layer(canvas, alpha: Image.Image, pos, offset, sigma, strength,
 
 
 def _caption_font(px: int):
-    # The engine's OWN font chain (render._font), replicated here so the placard reads
+    # The engine's OWN font chain (fonts.font), replicated here so the placard reads
     # in the same face as the poster's cartouche beside it -- and carries the glyphs the
     # cartouche does (the edition line's em-dash; Pillow's bundled face renders it as
     # tofu). The cartouche sets in the TITLE role, so the role binding is consulted
-    # first, then the sheet-wide face -- the same resolution order as render._role_face,
+    # first, then the sheet-wide face -- the same resolution order as fonts.role_face,
     # mirrored rather than imported so still-mode stays a bare Pillow+numpy dependency.
     # Same cross-host caveat the engine itself accepts and documents: byte-identical
     # within a host (the farm's own machine), no worse cross-host than the poster.

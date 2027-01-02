@@ -69,7 +69,7 @@ directly in `test_timelapse.py`. The "forever contract" cost is already amortize
 the same fixture discipline as every other deliverable: `manifest_animation_v1.json`
 is frozen alongside `manifest_v1.json`, the `animation` block is purely additive, and
 `MANIFEST_VERSION` stays 1 — every pre-film manifest is byte-for-byte unchanged. The
-render seams (`_paint_base` / `_paint_journey` / `_paint_overlays`) are the natural
+render seams (`render.base`, `route.draw`, `render.overlays`) are the natural
 layering of the paint pipeline, and they price a film at ~one full render plus N cheap
 route passes.
 
@@ -137,7 +137,7 @@ worn-width pass.
 1. **Embed photos in the manifest. — DONE.** A pinned photo now travels inside the
    file as a render-resolution JPEG `data:` URI (`provenance.build_final_spec`), carried
    at every manifest-emitting path (final, async final, reprint, continue, time-lapse,
-   the wallpaper bundle) so no deliverable silently loses it. `render._draw_photos`
+   the wallpaper bundle) so no deliverable silently loses it. `photopaint.draw`
    reads bytes-or-path through `provenance.load_photo`; the old path sanitizer is gone,
    replaced by `drop_unembedded_photos` (a manifest can no longer carry a server path,
    so there is nothing to traverse) plus a decompression-bomb guard on decode. Because

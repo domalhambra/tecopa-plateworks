@@ -182,7 +182,7 @@ GOLDEN_LIT_GAMMA = 1.4             # concentrate the warmth on the well-lit face
 # Every technique added so far (terrain depth, cast shadows + sky occlusion, Journey
 # Light) arrived the same way: three or four new parameters on `shaded_relief`, a new
 # `if knob > 0:` block wired into the middle of the composition chain, and a matching
-# edit in `render._paint_base`. That works, but it means each new module edits the one
+# edit in `terrain.paint`. That works, but it means each new module edits the one
 # function every existing poster's pixels come out of -- exactly the code the
 # forever-contract says to leave alone.
 #
@@ -201,7 +201,7 @@ GOLDEN_LIT_GAMMA = 1.4             # concentrate the warmth on the well-lit face
 # returns belongs to the chain, which composites into it in place (docs/relief-passes.md,
 # "Memory"), so a pass returns its argument or a fresh array nothing else holds. It runs
 # only when its `enabled(frame)` predicate is true, and its knob rides `frame.extras`
-# (see `render.relief_extra`), so nothing here needs a new parameter. The registry is
+# (see `relief_extra`), so nothing here needs a new parameter. The registry is
 # EMPTY by default and an empty stage is a strict no-op -- the forever-contract's
 # additive-default rule, applied to the extension mechanism itself.
 #
@@ -233,7 +233,7 @@ class ReliefFrame:
     golden: float = 0.0
     sun_azimuth: float | None = None  # the journey sun, when one is set
     sun_altitude: float | None = None
-    extras: dict = field(default_factory=dict)   # module knobs (render.relief_extra)
+    extras: dict = field(default_factory=dict)   # module knobs (relief_extra)
     tex: np.ndarray | None = None    # the texture high-pass, 0..1
     val: np.ndarray | None = None    # the valley-depth field, 0..1
     cast: np.ndarray | None = None   # ray-marched cast shadow, 0 = lit
@@ -266,6 +266,19 @@ class ReliefFrame:
         break "one spec, painted at many sizes" (invariant 1/2)."""
         return metres / self.res_m
 
+
+RELIEF_EXTRAS = {}
+
+def relief_extra(name):
+    """Register `fn(spec) -> value` as `frame.extras[name]` for every render."""
+    def deco(fn):
+        RELIEF_EXTRAS[name] = fn
+        return fn
+    return deco
+
+def relief_extras(spec):
+    """What every registered reader takes from this spec."""
+    return {name: fn(spec) for name, fn in RELIEF_EXTRAS.items()}
 
 def register_relief_pass(stage, name, fn, enabled=None):
     """Register `fn(array, frame) -> array` at `stage`. `enabled(frame) -> bool`
@@ -403,7 +416,7 @@ def shade_from(slope, aspect, azimuth=315, altitude=45):
 #
 # -- a CONSTANT ground resolution, independent of the render dpi. The proof and the
 # final blur the same ground grid and only differ in the resample back, exactly like
-# the cast-shadow working grid (render._shadow_res_m). A threshold in raw pixels would
+# the cast-shadow working grid (terrain.shadow_res_m). A threshold in raw pixels would
 # have made the final take the pyramid while the proof did not, and the preview would
 # have stopped predicting the print.
 BLUR_PYRAMID_SIGMA_PX = 16.0    # blurs wider than this run decimated
@@ -517,7 +530,7 @@ def _resize_to(a, shape):
 def _shadow_terms(elev, res_m, azimuth=315, altitude=45, z_factor=1.0,
                   shadow_res_m=None):
     """(cast, ao) at elev's grid, computed on a fixed GROUND-resolution working grid
-    (shadow_res_m, normally the proof's own pixel grid -- see render._shadow_res_m).
+    (shadow_res_m, normally the proof's own pixel grid -- see terrain.shadow_res_m).
     The proof and the final thereby ray-march the same terrain, so the masks agree
     across DPIs by construction; the rotate+sweep also runs on the small grid (cheap).
     A ground-unit pre-smooth makes the native and decimated grids converge on the
@@ -764,15 +777,13 @@ def _land_cover_blend(base, tint, weight, norm):
 def base_colour(elev, elev_min, elev_max, norm=None, biome=None):
     """The sheet's UNLIT colour: the hypsometric ramp with the biome tint mixed in.
     Hoisted verbatim out of `shaded_relief`'s "color" block -- same expressions, same
-    order, so the composed sheet is bit-identical -- because an outside renderer that
-    supplies its own light (scripts/hero_plate.py drapes this over a Cycles render)
-    needs exactly this plane, and a second copy of the mix would drift from the first.
+    order, so the composed sheet is bit-identical.
 
-    biome: optional (tint01, weight01) from render._biome_layers, aligned to `elev`
+    biome: optional (tint01, weight01) from terrain.biome_layers, aligned to `elev`
     -- or a function of no arguments that returns that pair, or None. The function is
     called once, here. The two planes are 16 bytes a pixel and nothing reads them
     after this blend, so a caller that hands over the function instead of the planes
-    (render._paint_terrain does) lets them be freed when this returns, where a pair
+    (terrain.paint does) lets them be freed when this returns, where a pair
     held in the caller's frame lived to the end of the render.
 
     The tint, the weight and `norm` may also be anything that broadcasts against the
@@ -826,7 +837,7 @@ def valley_pass(elev, radius_px=VALLEY_RADIUS_PX):
     s = np.percentile(depth, 99) + 1e-9
     return np.clip(depth / s, 0, 1)              # 0..1, 1 = deep valley
 
-def grain(shape, cell_px, strength, seed):
+def grain(shape: tuple[int, int], cell_px: float, strength: float, seed: int) -> np.ndarray:
     rng = np.random.default_rng(seed)
     h, w = shape
     small = rng.standard_normal((max(1, round(h / cell_px)),
@@ -843,7 +854,7 @@ def shaded_relief(elev, res_m, elev_min, elev_max,
                   texture_radius_px=TEXTURE_RADIUS_PX, valley_radius_px=VALLEY_RADIUS_PX,
                   biome=None, depth=0.0, shadow=0.0, shadow_res_m=None,
                   sun_azimuth=None, sun_altitude=None, golden=0.0, extras=None):
-    """biome: optional (tint01, weight01) from render._biome_layers -- an RGB tint
+    """biome: optional (tint01, weight01) from terrain.biome_layers -- an RGB tint
     field (0..1) and per-pixel confidence, aligned to `elev`. Applied to the
     hypsometric base with luminance matching + the alpine fade (see BIOME_MIX).
 

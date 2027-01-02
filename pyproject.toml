@@ -1,0 +1,136 @@
+# Lint and type rules. Run both with scripts/lint.sh.
+#
+# They aim at what coding agents add without being asked: a broad except that hides the
+# error, a hidden import, an `Any`, a flag argument, a function with ten jobs, code left in
+# a comment. LEGACY lists the modules not rewritten yet. Take a module off the list when you
+# rewrite it. Never add one.
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+extend-exclude = [      # LEGACY, for ruff
+    "app/basecache.py",
+    "app/credit.py",
+    "app/debug.py",
+    "app/density.py",
+    "app/geo.py",
+    "app/icc.py",
+    "app/ingest.py",
+    "app/logconfig.py",
+    "app/looks.py",
+    "app/order.py",
+    "app/orderfinish.py",
+    "app/ordernew.py",
+    "app/orderprep.py",
+    "app/orderpreview.py",
+    "app/orderproof.py",
+    "app/orderspec.py",
+    "app/orderstudio.py",
+    "app/panels.py",
+    "app/plates.py",
+    "app/previewpdf.py",
+    "app/proofpdf.py",
+    "app/provenance.py",
+    "app/regionbuild.py",
+    "app/regions.py",
+    "app/relief.py",
+    "app/solar.py",
+    "app/timelapse.py",
+    "marketing/build_deploy.py",
+    "region_prep.py",
+    "scripts/bake_playa.py",
+    "scripts/build_labels.py",
+    "scripts/dem_candidate.py",
+    "scripts/dem_coverage.py",
+    "scripts/docs_check.py",
+    "scripts/export_relief.py",
+    "scripts/fetch_track_network.py",
+    "scripts/macos/archive_dems.py",
+    "scripts/macos/bundle_checks.py",
+    "scripts/measure_final.py",
+    "scripts/order.py",
+    "scripts/pack_region.py",
+    "scripts/render_asset_farm.py",
+    "scripts/render_coinspin.py",
+    "scripts/render_mockups.py",
+    "scripts/render_model.py",
+    "scripts/story_config.py",
+    "scripts/stripe_check.py",
+    "scripts/track_network.py",
+    "scripts/track_straightness.py",
+    "scripts/verify_regions.py",
+]
+include = ["app/**/*.py", "scripts/**/*.py", "region_prep.py", "marketing/**/*.py"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "I", "UP", "B",
+    "ANN",                          # every argument and return has a type, and none is Any
+    "BLE001", "S110", "S112",       # no blind except, and none that swallows
+    "SIM", "RET",
+    "ARG", "ERA001", "RUF100",      # no dead argument, commented-out code or stale noqa
+    "FBT001", "FBT002",             # no boolean flag as a positional argument
+    "PLC0415",                      # imports live at the top
+    "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915",
+    "PGH003",                       # an ignore names the rule it ignores
+]
+ignore = ["ANN401"]                 # mypy's disallow_any_* settings cover Any where it matters
+
+[tool.ruff.lint.per-file-ignores]
+"app/main.py" = ["FBT001", "FBT002"]   # a route's flag is a named form field
+
+[tool.ruff.lint.mccabe]
+max-complexity = 8
+
+[tool.ruff.lint.pylint]
+max-args = 5
+max-branches = 8
+max-returns = 5
+max-statements = 40
+
+[tool.mypy]
+python_version = "3.14"
+files = ["app"]
+strict = true
+warn_unreachable = true
+enable_error_code = ["exhaustive-match", "ignore-without-code", "redundant-expr", "truthy-bool"]
+
+[[tool.mypy.overrides]]         # LEGACY, for mypy
+ignore_errors = true
+module = [
+    "app.basecache",
+    "app.credit",
+    "app.debug",
+    "app.density",
+    "app.geo",
+    "app.icc",
+    "app.ingest",
+    "app.logconfig",
+    "app.looks",
+    "app.order",
+    "app.orderfinish",
+    "app.ordernew",
+    "app.orderprep",
+    "app.orderpreview",
+    "app.orderproof",
+    "app.orderspec",
+    "app.orderstudio",
+    "app.panels",
+    "app.plates",
+    "app.previewpdf",
+    "app.proofpdf",
+    "app.provenance",
+    "app.regionbuild",
+    "app.regions",
+    "app.relief",
+    "app.solar",
+    "app.timelapse",
+]
+
+[[tool.mypy.overrides]]         # imported from app, and checked when they are rewritten
+ignore_errors = true
+module = ["region_prep", "scripts.*"]
+
+[[tool.mypy.overrides]]         # third-party packages that ship no types
+ignore_missing_imports = true
+module = ["rasterio.*", "scipy.*", "pyproj.*", "gpxpy.*", "imageio_ffmpeg.*", "pillow_heif.*"]

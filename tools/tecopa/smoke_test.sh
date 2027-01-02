@@ -63,7 +63,7 @@ START="$("$TECOPA" engine start --json)" || fail "engine start failed: $START"
 grep -q '"started" : true' <<<"$START" || fail "engine start did not start the engine"
 STATUS="$("$TECOPA" engine status --json)" || fail "engine status failed"
 grep -q '"debug" : true' <<<"$STATUS" \
-  || fail "the debug gate is off. Rebuild the launcher: scripts/macos/build_app.sh --install"
+  || fail "the debug gate is off. Quit Tecopa Plateworks and open it again"
 echo "  engine start + debug gate: OK"
 
 # 4. The CLI reads the debug routes

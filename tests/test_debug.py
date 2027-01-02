@@ -5,7 +5,6 @@
 # without re-importing app.main. The gate-off shape is tested on the live app.
 import ast
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -15,7 +14,8 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from app import basecache, debug, geo, jobs, main, serialize, session
+from app.compose import ProofForm
+from app import basecache, debug, geo, jobs, main, reopen, serialize, session
 from app.ingest import Track
 from app.spec import CompositionSpec
 from starlette.requests import Request
@@ -27,7 +27,7 @@ def _client():
     app.include_router(debug.build_router(
         queues={"render": q}, caches={"base": basecache.BaseCache(1000)},
         started=time.time() - 5, forms=main.DEBUG_FORMS, regions=main.REGIONS,
-        proof_form=main._proof_form_for, crop_px=main._crop_to_overview_px))
+        proof_form=reopen.proof_form, crop_px=reopen.crop_to_overview_px))
     # the routes answer only a local Host header, and TestClient's default is "testserver"
     return TestClient(app, base_url="http://127.0.0.1"), q
 
@@ -93,7 +93,6 @@ def test_engine_reports_identity_and_queue_widths():
     assert body["queues"] == {"render": 2}
     assert body["uptime_s"] >= 5
     assert body["pid"] > 0
-    assert body["store"] in ("MemoryStore", "SqliteStore")
     assert all(k.startswith("TECOPA_") for k in body["env"])
 
 
@@ -101,7 +100,7 @@ def test_jobs_lists_each_queue_without_results():
     c, q = _client()
     jid = q.submit(lambda: "secret-result")
     deadline = time.time() + 5
-    while q.status(jid)["state"] != "done" and time.time() < deadline:
+    while q.status(jid).state != "done" and time.time() < deadline:
         time.sleep(0.01)
     rows = c.get("/api/debug/jobs").json()["jobs"]
     assert len(rows) == 1
@@ -161,23 +160,23 @@ def test_forms_names_each_route_functions_fields_in_declaration_order():
     c, _ = _client()
     forms = c.get("/api/debug/forms").json()
     assert list(forms) == list(FORM_ROUTES)
-    assert forms["proof"] == list(inspect.signature(main.proof).parameters)
+    assert forms["proof"] == ProofForm.names()
     for name in ("session_id", "x0", "title", "print_w", "soft_light", "bleed"):
         assert name in forms["proof"], name
     assert forms["final_submit"] == ["session_id", "format", "embed_spec"]
     # a file parameter is a field too: the tool sends the file under this name
     assert forms["reprint"][0] == "file" and forms["continue"][0] == "file"
-    for name, fn in main.DEBUG_FORMS.items():
-        assert forms[name] == list(inspect.signature(fn).parameters), name
+    assert forms == main.DEBUG_FORMS
 
 
-def test_forms_table_holds_the_function_each_route_runs():
-    # The table holds the functions, not their names, so a rename with no table edit
-    # is a NameError when app.main is imported. This holds the other half: an entry
-    # that names a function its route no longer runs.
-    posts = {r.path: r.endpoint for r in main.app.routes
-             if "POST" in (getattr(r, "methods", None) or ())}
-    assert main.DEBUG_FORMS == {name: posts[path] for name, path in FORM_ROUTES.items()}
+def test_forms_lists_the_fields_each_route_really_reads():
+    """The table is read from the functions. This holds the other half: the function it reads
+    is the one its route runs, and every field it lists is one the route takes."""
+    routes = {r.path: r for r in main.app.routes if "POST" in (getattr(r, "methods", None) or ())}
+    for name, path in FORM_ROUTES.items():
+        body = routes[path].body_field.field_info.annotation.model_fields
+        fields = [field.alias or name_ for name_, field in body.items()]
+        assert main.DEBUG_FORMS[name] == fields, name
 
 
 def test_starter_crop_at_the_default_size_is_the_upload_answer():
@@ -309,8 +308,8 @@ def test_proof_form_and_crop_stamp_the_same_spec_again():
     body = r.json()
     assert set(body) == {"proof_form", "crop"}
     form, crop = body["proof_form"], body["crop"]
-    assert form == main._proof_form_for(first)
-    assert set(form) <= set(inspect.signature(main.proof).parameters)
+    assert form == reopen.proof_form(first)
+    assert set(form) <= set(ProofForm.names())
     assert isinstance(crop, list) and len(crop) == 4
     assert all(type(v) in (int, float) for v in crop), crop
     assert crop[0] < crop[2] and crop[1] < crop[3]
@@ -925,7 +924,7 @@ def test_studio_post_leaves_the_session_the_jobs_and_the_caches_as_they_were():
     sid = _upload()["session"]
     jid = q.submit(lambda: "done")
     deadline = time.time() + 5
-    while q.status(jid)["state"] != "done" and time.time() < deadline:
+    while q.status(jid).state != "done" and time.time() < deadline:
         time.sleep(0.01)
     before = (_frozen(sid), sorted(session.ids()), q.snapshot(),
               c.get("/api/debug/caches").json())

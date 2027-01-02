@@ -2,7 +2,7 @@
 """Bleed/trim (v1.12) -- the contract suite.
 
 - bleed_in 0 (the default; every pre-feature manifest) is the EXACT pre-feature
-  sheet: sheet_geometry returns the spec object itself, the trim box is the canvas;
+  sheet: Sheet.of keeps the spec object itself, the trim box is the canvas;
 - the canvas is trim + 2*bleed; the zoom cap is judged on the TRIM mapping
   (ground-per-pixel is bleed-invariant, so toggling bleed can't flip a crop across
   the cap); the MP ceiling is judged on the CANVAS (that is what gets allocated);
@@ -18,7 +18,8 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from app import render, serialize
+from app import render, route, serialize
+from app.canvas import Sheet
 from app.spec import CompositionSpec, SpecError, OffDemError, BLEED_MAX_IN
 from conftest import synthetic_region
 # _cfg/_spec: local copies of the shared spec helpers (formerly in test_profile_rev)
@@ -86,20 +87,22 @@ def test_manifest_emits_bleed_and_round_trips():
     assert serialize.spec_from_json(serialize.spec_to_json(_spec())).bleed_in == 0.0
 
 
-# ---- Task B3: the sheet_geometry seam ----
+# ---- Task B3: the Sheet seam ----
 
-def test_sheet_geometry_identity_at_zero():
+def test_sheet_identity_at_zero():
     """The no-op proof: at bleed 0 the paint-spec IS the spec (same object -- no
     copy, no drift surface) and the trim box IS the canvas."""
     s = _spec()
-    paint, trim = render.sheet_geometry(s, 96)
+    sheet = Sheet.of(s, 96)
+    paint, trim = sheet.paint, sheet.trim
     assert paint is s
     assert trim == (0, 0, *s.pixel_size(96))
 
 
-def test_sheet_geometry_grows_crop_by_the_bleed_ground_band():
+def test_sheet_grows_crop_by_the_bleed_ground_band():
     s = _spec(print_w_in=9, print_h_in=12, bleed_in=0.125)
-    paint, trim = render.sheet_geometry(s, 300)
+    sheet = Sheet.of(s, 300)
+    paint, trim = sheet.paint, sheet.trim
     gpi = (s.crop[2] - s.crop[0]) / s.print_w_in
     b = 0.125 * gpi
     assert paint.crop == pytest.approx((s.crop[0] - b, s.crop[1] - b,
@@ -154,13 +157,16 @@ def _blank(w, h):
 
 
 def test_keyline_measures_from_the_trim_box():
+    from app import furniture
+    from app.canvas import Box, Canvas
     w, h, b = 900, 1200, 12                      # 12 px of bleed on a fake canvas
     dpi = 96
-    plain = np.asarray(render._draw_keyline(_blank(w, h), w, h, dpi))
-    inset = round(render.KEYLINE_INSET_IN * dpi)
-    shifted = np.asarray(render._draw_keyline(
-        _blank(w + 2 * b, h + 2 * b), w + 2 * b, h + 2 * b, dpi,
-        trim=(b, b, w + b, h + b)))
+    c0 = Canvas((0.0, 0.0, 1.0, 1.0), w, h, dpi)
+    plain = np.asarray(furniture.draw_keyline(_blank(w, h), c0, c0.box))
+    inset = round(furniture.KEYLINE_INSET_IN * dpi)
+    c1 = Canvas((0.0, 0.0, 1.0, 1.0), w + 2 * b, h + 2 * b, dpi)
+    shifted = np.asarray(furniture.draw_keyline(
+        _blank(w + 2 * b, h + 2 * b), c1, Box(b, b, w + b, h + b)))
     # the same keyline, translated by exactly the bleed: trim-relative furniture
     assert np.array_equal(plain[inset:inset + 3, inset:inset + 3],
                           shifted[b + inset:b + inset + 3, b + inset:b + inset + 3])
@@ -170,11 +176,12 @@ def test_full_bleed_render_keeps_furniture_off_the_bleed_band():
     """End to end: on a bleed render, the outer band (everything past the trim box)
     contains terrain only -- no keyline ink. The keyline is the darkest furniture;
     assert the band is free of its ink color while the trim ring contains it."""
+    from app import furniture
     s = _spec(bleed_in=0.125, title_text="LASSEN TRAVERSE", profile=True)
     img = np.asarray(render.rasterize(s, 96, REGION_DIR).convert("RGB"))
     bpx = round(0.125 * 96)
-    kl = round(render.KEYLINE_INSET_IN * 96)
-    ink = np.array(render.TERMINUS_INK)
+    kl = round(furniture.KEYLINE_INSET_IN * 96)
+    ink = np.array(route.TERMINUS_INK)
 
     def has_ink(region):
         return (np.abs(region.astype(int) - ink).sum(axis=-1) < 60).any()
@@ -189,10 +196,10 @@ def test_pdf_page_grows_by_the_bleed():
     """9x12 + 0.125 bleed @300 -> 2775x3675 px -> 666x882 pt page. Follows the
     MediaBox assertion pattern of tests/test_main.py."""
     import re
-    from app.main import _encode_final
+    from app.delivery import encode
     s = _spec(print_w_in=9, print_h_in=12, bleed_in=0.125)
     img = render.rasterize(s, 300, REGION_DIR)
-    pdf = _encode_final(img.convert("RGB"), "pdf")
+    pdf = encode(img.convert("RGB"), "pdf", None, 300)
     m = re.search(rb"/MediaBox\s*\[\s*0\s+0\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)", pdf)
     assert m and (round(float(m.group(1))), round(float(m.group(2)))) == (666, 882)
 

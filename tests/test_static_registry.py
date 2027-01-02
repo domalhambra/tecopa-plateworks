@@ -2,7 +2,7 @@
 """The studio has no JS test runner, so the control registry and the studio shell are
 checked from here as text. Each rule below is a bug that actually shipped: a duplicate
 key inside one control literal is legal JS that silently keeps the LAST value -- which
-is how five help sentences (oblique, contours, compass, tlHoldMs, tlLeaderMs) vanished
+is how help sentences (contours, compass, tlHoldMs, tlLeaderMs) vanished
 while pasted into a neighbour's literal; a control without help is an unexplained
 slider, the exact failure the ?-affordance exists to prevent; and a duplicated DOM id
 makes getElementById resolve the first match and silently orphan the rest (the
@@ -182,9 +182,8 @@ def test_debug_hook_sends_the_state_keys_the_engine_keeps():
 def test_the_studio_sends_a_set_with_the_engines_own_field_names():
     """The two set fields have one name each on the wire. A typo here would send a
     set as a single sheet with no error, because FastAPI ignores an unknown field."""
-    import inspect
-    from app import main
-    params = inspect.signature(main.proof).parameters
+    from app.compose import ProofForm
+    params = ProofForm.names()
     assert "panels" in params and "panel_gap" in params
     api = (STATIC / "api.js").read_text(encoding="utf-8")
     assert re.search(r"\bpanels: panels > 1 \? panels : undefined", api)
@@ -281,11 +280,10 @@ def test_a_restored_set_keeps_the_crop_the_engine_returns():
 
 
 def test_a_set_stops_each_job_it_cannot_have_before_anything_is_submitted():
-    """The engine has no wallpaper bundle, no film and no mockup of a set. The share kit
+    """The engine has no wallpaper bundle and no film of a set. The share kit
     queued the 71 megapixel poster final first and was refused after it. Each of these
     stops for a set before its first request and before it disables its control."""
     for module, name, first in (("social.js", "buildKit", "proof.hasFreshProof()"),
-                                ("social.js", "stageMockups", ".disabled = true"),
                                 ("films.js", "renderTimelapse", "tlInFlight = true")):
         body = _function_body(module, name)
         assert SET_GUARD in body, f"{name} has no stop for a set"
@@ -303,7 +301,7 @@ def test_a_set_stops_each_job_it_cannot_have_before_anything_is_submitted():
         n = len(re.findall(r"\bapi\.submit\w+\(state\.session\b", path.read_text(encoding="utf-8")))
         if n:
             found[path.name] = n
-    assert found == {"films.js": 1, "proof.js": 2, "social.js": 4}, found
+    assert found == {"films.js": 1, "proof.js": 2, "social.js": 3}, found
 
 
 def test_the_save_file_note_has_its_own_sentence_for_a_set_as_pdf():
@@ -382,57 +380,3 @@ def test_auto_orientation_of_a_set_takes_the_nearer_sheet():
         ["node", "-e", fn.group(0).replace("export function", "function").replace(
             "aspect = trackAspect()", "aspect") + "console.log(setAutoIsLandscape(2, 2, 0))"],
         capture_output=True, text=True, check=True).stdout) is False     # no box yet
-
-
-
-# ---- the viewshed wash controls (docs/superpowers/specs/2026-11-01-viewshed-wash-design.md) ----
-# One spec field, two controls: a switch and a strength. Each rule is held as text.
-
-def _control(cid):
-    return dict(_control_literals())[cid]
-
-
-def test_the_wash_is_off_for_a_new_poster_and_the_help_is_the_profiles_register():
-    store = (STATIC / "store.js").read_text(encoding="utf-8")
-    assert re.search(r"^\s*viewshedOn: false,", store, re.M), \
-        "a new poster starts with the wash off (unlike Soft light)"
-    sw, strength = _control("viewshedOn"), _control("viewshed")
-    assert "type: 'toggle'" in sw and "default: false" in sw and "affectsProof: true" in sw
-    assert ("help: 'Quiets the ground you couldn\\'t see from your marks. "
-            "Calculated from the land alone, with no trees.'") in sw
-    assert "type: 'slider'" in strength and "default: 0.6" in strength
-    assert "visibleWhen: (s) => s.style.viewshedOn" in strength, \
-        "the strength shows only while the switch is on"
-    assert "section: 'style'" in sw and "panel: 'Terrain'" in sw
-    assert "panel: 'Terrain'" in strength
-
-
-def test_the_slider_stays_inside_the_spec_bound():
-    """STYLE_BOUNDS['viewshed'] is 0 to 1. The slider starts above 0 because 0 is the
-    switch's own off, and it never passes the bound."""
-    from app.spec import STYLE_BOUNDS
-    lo, hi = STYLE_BOUNDS["viewshed"]
-    strength = _control("viewshed")
-    mn = float(re.search(r"\bmin: ([0-9.]+)", strength).group(1))
-    mx = float(re.search(r"\bmax: ([0-9.]+)", strength).group(1))
-    assert lo < mn < mx == hi
-
-
-def test_the_proof_sends_zero_while_the_switch_is_off():
-    api = (STATIC / "api.js").read_text(encoding="utf-8")
-    assert "viewshed: style.viewshedOn ? style.viewshed : 0," in api
-
-
-def test_a_look_carries_the_wash_and_the_plain_look_turns_it_off():
-    store = (STATIC / "store.js").read_text(encoding="utf-8")
-    paths = re.search(r"const SNAPSHOT_PATHS = \[(.*?)\];", store, re.S).group(1)
-    assert "'style.viewshedOn'" in paths and "'style.viewshed'" in paths
-    presets = (STATIC / "presets.js").read_text(encoding="utf-8")
-    archival = re.search(r"id: 'archival'.*?\} \},", presets, re.S).group(0)
-    assert "'style.viewshedOn': false" in archival
-
-
-def test_a_continued_poster_restores_the_wash_as_printed():
-    compose = (STATIC / "compose.js").read_text(encoding="utf-8")
-    assert ("viewshedOn: (s.viewshed ?? 0) > 0, "
-            "viewshed: (s.viewshed ?? 0) > 0 ? s.viewshed : 0.6") in compose

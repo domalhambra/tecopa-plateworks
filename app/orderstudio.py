@@ -32,10 +32,10 @@ from PIL.ImageCms import PyCMSError
 
 from app import order as od
 from app import orderproof, orderspec, provenance
-from app.order import Order, OrderError
+from app.order import Order, OrderError, OrderState
 from app.papers import PaperError
 from app.serialize import spec_to_json
-from app.spec import SpecError
+from app.spec import SpecError, finite_number
 
 PROOF_REMOVED = "The client proof files were removed; save again to write them."
 NOT_SAVED = "Save to order first: the studio's proof differs from the saved one."
@@ -71,7 +71,7 @@ class PhotoChangeError(ValueError):
     """A malformed photo change (the route answers 422). Nothing was written."""
 
 
-def _prepared(order: Order, state: dict) -> bool:
+def _prepared(order: Order, state: OrderState) -> bool:
     try:
         orderspec.plate_dir(state)
         return True
@@ -88,7 +88,7 @@ def _remove_client_proofs(order: Order) -> None:
             pass
 
 
-def _layout_stands(state: dict, crop, orderprep) -> bool:
+def _layout_stands(state: OrderState, crop, orderprep) -> bool:
     """The photos were laid out on `crop` (state's layout_crop). A state with no
     layout_crop (prepared before it was recorded) counts as laid out on it: its boxes
     stand until an edit lays them out again."""
@@ -96,7 +96,7 @@ def _layout_stands(state: dict, crop, orderprep) -> bool:
             or orderprep.same_crop(state.get("layout_crop"), crop))
 
 
-def approval_ok(order: Order, state: dict) -> bool:
+def approval_ok(order: Order, state: OrderState) -> bool:
     """True when the order has an approval whose hash is the hash of the spec Finish
     would print, and the studio saved that spec. An unreadable spec is not approved."""
     approval = state.get("approval")
@@ -215,18 +215,12 @@ def ground_to_proof_px(spec, dpi, x, y) -> tuple:
 PX_LIMIT = 1e7               # proof pixels: far past any sheet, short of float overflow
 
 
-def _finite(v) -> bool:
-    """A real, finite JSON number (provenance's own test: a huge integer is finite, and
-    math.isfinite would raise on it)."""
-    return provenance._finite_number(v)
-
-
-def _plate_bounds(state: dict) -> tuple:
+def _plate_bounds(state: OrderState) -> tuple:
     with open(os.path.join(orderspec.plate_dir(state), "region.json")) as f:
         return tuple(float(v) for v in json.load(f)["bounds"])
 
 
-def _bounded(state: dict, key: str, value, why: str) -> dict:
+def _bounded(state: OrderState, key: str, value, why: str) -> dict:
     """`value` as a box or crop the manifest door accepts (provenance.bound_photo_keys),
     or PhotoChangeError."""
     pw, ph = (float(v) for v in state["print_in"])
@@ -237,7 +231,7 @@ def _bounded(state: dict, key: str, value, why: str) -> dict:
     return hs[key]
 
 
-def _checked(state: dict, file: str, change, view, dpi) -> dict:
+def _checked(state: OrderState, file: str, change, view, dpi) -> dict:
     """The change as the values manual.photos keeps (None removes a key: the photo goes
     back to Prepare's value), or PhotoChangeError / PhotoNotFound. Writes nothing."""
     if not isinstance(change, dict):
@@ -264,7 +258,7 @@ def _checked(state: dict, file: str, change, view, dpi) -> dict:
         raise PhotoChangeError("Send spot or spot_px, not both.")
     if "spot_px" in change:
         sp = change["spot_px"]
-        if not (isinstance(sp, dict) and _finite(sp.get("px")) and _finite(sp.get("py"))
+        if not (isinstance(sp, dict) and finite_number(sp.get("px")) and finite_number(sp.get("py"))
                 and abs(sp["px"]) <= PX_LIMIT and abs(sp["py"]) <= PX_LIMIT):
             raise PhotoChangeError(BAD_SPOT_PX)
         x, y = proof_px_to_ground(view, dpi, sp["px"], sp["py"])
@@ -275,8 +269,8 @@ def _checked(state: dict, file: str, change, view, dpi) -> dict:
             out["spot"] = None
         else:
             w, s, e, n = _plate_bounds(state)
-            if not (isinstance(spot, dict) and _finite(spot.get("x"))
-                    and _finite(spot.get("y")) and w <= spot["x"] <= e
+            if not (isinstance(spot, dict) and finite_number(spot.get("x"))
+                    and finite_number(spot.get("y")) and w <= spot["x"] <= e
                     and s <= spot["y"] <= n):
                 raise PhotoChangeError(BAD_SPOT)
             out["spot"] = {"x": float(spot["x"]), "y": float(spot["y"])}
@@ -301,12 +295,24 @@ def _checked(state: dict, file: str, change, view, dpi) -> dict:
     return out
 
 
-def _photo_fields(spec) -> dict:
+def under(path: str, root: str) -> bool:
+    """True when `path` really is inside `root`, links followed."""
+    return os.path.realpath(path).startswith(os.path.realpath(root) + os.sep)
+
+
+def owns_photo(order_dir: str | None, hs: object) -> bool:
+    """A hotspot whose photo is the order's own work JPEG (Prepare's work/photos)."""
+    photo = hs.get("photo") if order_dir and isinstance(hs, dict) else None
+    return (isinstance(photo, str) and under(photo, order_dir)
+            and os.path.basename(os.path.dirname(photo)) == "photos")
+
+
+def photo_fields(spec) -> dict:
     return {"photo_layout": spec.photo_layout, "photo_band_side": spec.photo_band_side,
             "photo_box_in": float(spec.photo_box_in)}
 
 
-def view_after(order: Order, state: dict, view):
+def view_after(order: Order, state: OrderState, view):
     """The spec the studio proofs next: `view` (the spec of the proof on screen) with the
     photo fields and photo hotspots the state gives now, its crop moved as Prepare moves
     its frame when the layout or the band's end changed (orderspec.crop_for_layout).
@@ -319,11 +325,11 @@ def view_after(order: Order, state: dict, view):
     plain = [h for h in view.hotspots if not (isinstance(h, dict) and h.get("photo"))]
     photos = [h for h in now.hotspots if isinstance(h, dict) and h.get("photo")]
     spec = dataclasses.replace(view, crop=tuple(crop), hotspots=plain + photos,
-                               **_photo_fields(now))
+                               **photo_fields(now))
     return spec, tuple(crop) != tuple(view.crop)
 
 
-def photo_view(order: Order, state: dict, view, dpi: float = PROOF_DPI) -> dict:
+def photo_view(order: Order, state: OrderState, view, dpi: float = PROOF_DPI) -> dict:
     """What the studio's photo panel shows, measured on `view` (the spec of the proof on
     screen) at `dpi`: each photo in file-name order with its spot and its box in proof
     pixels, the layout, the band's end, the box size, the sheet in proof pixels, every
@@ -332,13 +338,13 @@ def photo_view(order: Order, state: dict, view, dpi: float = PROOF_DPI) -> dict:
     A photo's box_px is the photo square (x0, y0, x1, y1) where the poster paints it:
     its spot plus its offset, pulled inside the sheet as the renderer pulls it. Only an
     open layout has boxes; the band places its own."""
-    from app import render
+    from app import photopaint
     dpi = float(dpi)
     sheet_w, sheet_h = float(view.print_w_in) * dpi, float(view.print_h_in) * dpi
     layout = orderspec.photo_layout(state)
     box_in = state.get("photo_box_in")
-    box_in = float(box_in) if _finite(box_in) else float(view.photo_box_in)
-    fs, ft, fb = render._photo_frame_fracs(view.photo_frame_style)
+    box_in = float(box_in) if finite_number(box_in) else float(view.photo_box_in)
+    fs, ft, fb = photopaint.frame_fractions(view.photo_frame_style)
     edits = (state.get("manual") or {}).get("photos") or {}
     rows = []
     for p in orderspec.effective_photos(state):
@@ -350,7 +356,7 @@ def photo_view(order: Order, state: dict, view, dpi: float = PROOF_DPI) -> dict:
             h, b = box_in * dpi / 2, box_in * dpi
             cx = spot_px[0] + p["box"]["dx_in"] * dpi
             cy = spot_px[1] + p["box"]["dy_in"] * dpi
-            # the frame (photo + mat), pulled inside the sheet as render._draw_photos does
+            # the frame (photo + mat), pulled inside the sheet as app/photopaint.py does
             fx0 = min(max(cx - h - fs * b, 0.0), max(0.0, sheet_w - (b + 2 * fs * b)))
             fy0 = min(max(cy - h - ft * b, 0.0), max(0.0, sheet_h - (b + (ft + fb) * b)))
             x0, y0 = fx0 + fs * b, fy0 + ft * b

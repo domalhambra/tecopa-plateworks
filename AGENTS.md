@@ -7,7 +7,8 @@ everything under `docs/` is `docs/README.md`.
 Dev server: `.venv/bin/uvicorn app.main:app --reload`. Tests:
 `.venv/bin/python -m pytest -n auto -m "not slow" -q` is the fast tier and
 `.venv/bin/python -m pytest -n auto -q` the full suite. There is no build for
-the engine. The macOS launcher is `scripts/macos/build_app.sh --install`, and
+the engine. The Mac app is built
+by `scripts/macos/build_bundle.sh` (see Build the Mac app), and
 the landing page deploys by hand only, per `marketing/DEPLOY.md`.
 
 Two rules an agent breaks most easily: never size anything on the poster in pixels

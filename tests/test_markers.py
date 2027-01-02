@@ -4,13 +4,21 @@
 import numpy as np
 from PIL import Image
 from app.spec import CompositionSpec
-from app import render
+from app import furniture, markers, photopaint, render
+from app.canvas import Canvas, Sheet
 
 def _spec(hotspots, **kw):
     return CompositionSpec(
         region_id="t", crs="EPSG:32610", crop=(0, 0, 1000, 1000),
         print_w_in=10, print_h_in=10, native_resolution_m=10,
         tracks=[], hotspots=hotspots, seed=7, **kw)
+
+def _markers(img, spec, lum, w, h, dpi):
+    return markers.draw(img, spec, Canvas(spec.crop, w, h, dpi), lum)
+
+def _photos(img, spec, w, h, dpi):
+    canvas = Canvas(spec.crop, w, h, dpi)
+    return photopaint.draw(img, spec, canvas, canvas.box)
 
 def _blank(w, h):
     return Image.new("RGBA", (w, h), (128, 128, 128, 255))
@@ -21,7 +29,7 @@ def test_each_icon_draws_ink():
     for icon in ("peak", "camp", "water", "flag", "camera", "star"):
         spec = _spec([{"x": 500, "y": 500, "weight": 3, "icon": icon}],
                      marker_diameter_in=0.8)
-        out = np.asarray(render._draw_markers(_blank(w, h), spec, lum, w, h, dpi=96).convert("RGB"))
+        out = np.asarray(_markers(_blank(w, h), spec, lum, w, h, 96).convert("RGB"))
         # gold disc present, and dark glyph ink somewhere inside it
         gold = (np.abs(out[..., 0].astype(int) - 190) < 40) & (out[..., 2] < 130)
         dark = (out.sum(axis=2) < 200)
@@ -34,7 +42,7 @@ def test_label_renders_plate_and_text():
     spec = _spec([{"x": 200, "y": 500, "weight": 3, "label": "Eagle Lake"}],
                  marker_diameter_in=0.4, label_pt=24)
     base = np.asarray(_blank(w, h).convert("RGB"))
-    out = np.asarray(render._draw_markers(_blank(w, h), spec, lum, w, h, dpi=96).convert("RGB"))
+    out = np.asarray(_markers(_blank(w, h), spec, lum, w, h, 96).convert("RGB"))
     assert not np.array_equal(base, out)               # something was drawn
     cream = (out[..., 0] > 225) & (out[..., 1] > 220) & (out[..., 2] > 200)
     assert cream.sum() > 100                            # the cream label plate
@@ -44,31 +52,31 @@ def test_photo_pin_composites_and_tolerates_missing(tmp_path):
     p = tmp_path / "pic.png"
     Image.new("RGB", (80, 80), (255, 0, 255)).save(p)   # vivid magenta, not in any palette
     spec = _spec([{"x": 500, "y": 500, "weight": 3, "photo": str(p)}], photo_box_in=2.0)
-    out = np.asarray(render._draw_photos(_blank(w, h), spec, w, h, dpi=96).convert("RGB"))
+    out = np.asarray(_photos(_blank(w, h), spec, w, h, 96).convert("RGB"))
     magenta = (out[..., 0] > 200) & (out[..., 1] < 80) & (out[..., 2] > 200)
     assert magenta.sum() > 200                          # the photo thumbnail landed
 
     # a missing file must not crash the render -- it is simply skipped
     spec2 = _spec([{"x": 500, "y": 500, "weight": 3, "photo": str(tmp_path / "nope.png")}])
-    render._draw_photos(_blank(w, h), spec2, w, h, dpi=96)
+    _photos(_blank(w, h), spec2, w, h, 96)
 
 def test_marker_ring_slider_and_size():
     # ring=0 -> no outline ring pixels; a bigger marker_diameter_in -> more disc pixels
     w = h = 400
     lum = np.zeros((h, w), np.float32)               # dark bg -> would get a PAPER ring
     base_kw = dict(marker_diameter_in=0.5)
-    ringed = np.asarray(render._draw_markers(
+    ringed = np.asarray(_markers(
         _blank(w, h), _spec([{"x": 500, "y": 500, "weight": 3}], **base_kw),
-        lum, w, h, dpi=96).convert("RGB"))
-    ringless = np.asarray(render._draw_markers(
+        lum, w, h, 96).convert("RGB"))
+    ringless = np.asarray(_markers(
         _blank(w, h), _spec([{"x": 500, "y": 500, "weight": 3}], marker_ring=0.0, **base_kw),
-        lum, w, h, dpi=96).convert("RGB"))
+        lum, w, h, 96).convert("RGB"))
     paper = lambda a: ((a[..., 0] > 230) & (a[..., 1] > 225) & (a[..., 2] > 210)).sum()
     assert paper(ringed) > 50, "no ring drawn at default"
     assert paper(ringless) < paper(ringed) / 4, "ring=0 still draws a ring"
-    small = np.asarray(render._draw_markers(
+    small = np.asarray(_markers(
         _blank(w, h), _spec([{"x": 500, "y": 500, "weight": 3}], marker_diameter_in=0.14),
-        lum, w, h, dpi=96).convert("RGB"))
+        lum, w, h, 96).convert("RGB"))
     gold = lambda a: ((np.abs(a[..., 0].astype(int) - 190) < 40) & (a[..., 2] < 130)).sum()
     assert gold(ringless) > gold(small) * 3, "marker size slider has no effect"
 
@@ -80,7 +88,7 @@ def test_photo_frame_styles(tmp_path):
     def frame_pixels(style):
         spec = _spec([{"x": 500, "y": 500, "weight": 3, "photo": str(p)}],
                      photo_box_in=2.0, photo_frame_style=style)
-        out = np.asarray(render._draw_photos(_blank(w, h), spec, w, h, dpi=96).convert("RGB"))
+        out = np.asarray(_photos(_blank(w, h), spec, w, h, 96).convert("RGB"))
         cream = ((out[..., 0] > 230) & (out[..., 1] > 225) & (out[..., 2] > 200)).sum()
         magenta = ((out[..., 0] > 200) & (out[..., 1] < 80) & (out[..., 2] > 200)).sum()
         return cream, magenta
@@ -126,18 +134,18 @@ def test_a_box_offset_moves_the_box(tmp_path):
     p = _solid(tmp_path, "m.png", (255, 0, 255))
     spec = _spec([{"x": 500, "y": 500, "weight": 3, "photo": p,
                    "box": {"dx_in": -2.5, "dy_in": 2.0}}], photo_box_in=1.0)
-    out = np.asarray(render._draw_photos(_blank(w, h), spec, w, h, dpi=dpi).convert("RGB"))
+    out = np.asarray(_photos(_blank(w, h), spec, w, h, dpi).convert("RGB"))
     ys, xs = np.nonzero(_magenta(out))
     # the box is centred at the spot + the offset: (300 - 150, 300 + 120)
     assert abs((xs.min() + xs.max()) / 2 - 150) <= 1
     assert abs((ys.min() + ys.max()) / 2 - 420) <= 1
     assert xs.max() - xs.min() + 1 == 60 and ys.max() - ys.min() + 1 == 60   # a 1 in box
     ms = max(2, round(60 * 0.05))
-    assert tuple(out[420, 150 - 30 - ms // 2 - 1]) == render.PHOTO_FRAME       # the mat
+    assert tuple(out[420, 150 - 30 - ms // 2 - 1]) == furniture.PLATE       # the mat
     # nothing up and to the right of the spot, where an old photo goes
     assert not _magenta(out[:300, 300:]).any()
     # the leader: one straight line in the edge colour from the spot toward the box
-    edge = np.all(out == render.PHOTO_EDGE, axis=2)
+    edge = np.all(out == photopaint.EDGE, axis=2)
     for t in (0.2, 0.5, 0.7):
         x, y = round(300 + t * (150 - 300)), round(300 + t * (420 - 300))
         assert edge[y - 1:y + 2, x - 1:x + 2].any(), t
@@ -166,8 +174,8 @@ def test_old_hotspots_without_box_render_as_before(tmp_path):
     for style, (photos_hash, overlays_hash) in GOLDEN_OLD_PHOTOS.items():
         spec = _spec(hs, photo_box_in=2.0, photo_frame_style=style, title_text="",
                      compass=False, keyline=False)
-        img = render._draw_photos(_blank(w, h), spec, w, h, 60)
-        ov = render._paint_overlays(_blank(w, h), spec, np.zeros((h, w)), w, h, 60)
+        img = _photos(_blank(w, h), spec, w, h, 60)
+        ov = render.overlays(_blank(w, h), Sheet.of(spec, 60), np.zeros((h, w)))
         assert hashlib.sha256(np.asarray(img).tobytes()).hexdigest() == photos_hash, style
         assert hashlib.sha256(np.asarray(ov).tobytes()).hexdigest() == overlays_hash, style
 
@@ -180,7 +188,7 @@ def test_crop_focus_moves_the_window(tmp_path):
         if crop is not None:
             hs["crop"] = crop
         spec = _spec([hs], photo_box_in=1.5)
-        out = np.asarray(render._draw_photos(_blank(w, h), spec, w, h, dpi=60).convert("RGB"))
+        out = np.asarray(_photos(_blank(w, h), spec, w, h, 60).convert("RGB"))
         red = ((out[..., 0] > 200) & (out[..., 1] < 60) & (out[..., 2] < 60)).sum()
         blue = ((out[..., 0] < 60) & (out[..., 1] < 60) & (out[..., 2] > 200)).sum()
         return red, blue
@@ -202,7 +210,7 @@ def test_a_bad_box_or_crop_is_tolerated_at_render_time(tmp_path):
     def render_one(**keys):
         spec = _spec([dict({"x": 500, "y": 500, "weight": 3, "photo": p}, **keys)],
                      photo_box_in=1.5)
-        return np.asarray(render._draw_photos(_blank(w, h), spec, w, h, dpi=60))
+        return np.asarray(_photos(_blank(w, h), spec, w, h, 60))
 
     bad = render_one(box={"dx_in": math.nan, "dy_in": 1.0}, crop={"cx": 5, "cy": 0.5})
     good = render_one(crop={"cx": 1.0, "cy": 0.5})       # no box: today's placement

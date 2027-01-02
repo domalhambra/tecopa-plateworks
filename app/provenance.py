@@ -31,7 +31,7 @@ import os
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 from app import serialize
-from app.spec import CompositionSpec, SpecError, PHOTO_SOURCES
+from app.spec import CompositionSpec, SpecError, PHOTO_SOURCES, finite_number, number_pair
 
 MANIFEST_KEY = "trailprint"        # the zTXt chunk keyword -- FROZEN v1 format keyword: it
                                    # predates the Tecopa Plateworks rename and every existing
@@ -202,6 +202,12 @@ def region_pack_block(region_dir, labels: bool = False, biome: bool = False,
             "assets": assets}
 
 
+def region_pack_for(region_dir, spec: CompositionSpec) -> dict | None:
+    """The identity of the plate `spec` is painted from: only the assets it draws."""
+    return region_pack_block(region_dir, labels=spec.labels, biome=spec.biome,
+                             dry_lakes=spec.dry_lakes)
+
+
 def bound_geometry(spec: CompositionSpec) -> CompositionSpec:
     """Refuse a manifest-derived spec whose geometry is a resource bomb, BEFORE
     validate()/rasterize touch it. A crafted PNG could declare millions of points or
@@ -293,13 +299,9 @@ class RecordBudgetError(ValueError):
 
 
 def _is_square_cut(hs: dict) -> bool:
-    """True if the renderer cuts this hotspot's photo to a square: it has a `box` offset
-    or a `crop` focus the renderer reads (render._photo_box_offset / _photo_crop_focus,
-    so their finiteness test, render._finite_real, is the one used here). Without either
-    the photo is fitted, as it always was."""
-    from app import render           # here: render imports this module
-    return (render._photo_box_offset(hs) is not None
-            or render._photo_crop_focus(hs) is not None)
+    """True when app/photopaint.py cuts this photo to a square: it has a box or a crop focus."""
+    return bool(number_pair(hs.get("box"), "dx_in", "dy_in")
+                or number_pair(hs.get("crop"), "cx", "cy"))
 
 
 def _fit_scale(w: int, h: int, edge: int, square: bool) -> float:
@@ -516,15 +518,6 @@ def drop_unembedded_photos(spec: CompositionSpec) -> CompositionSpec:
     return spec
 
 
-def _finite_number(v) -> bool:
-    """A real, finite JSON number. A bool is not one (True would pass as 1)."""
-    if isinstance(v, bool):
-        return False
-    if isinstance(v, int):                  # always finite; math.isfinite(10**400) raises
-        return True
-    return isinstance(v, float) and math.isfinite(v)
-
-
 def bound_photo_keys(spec: CompositionSpec) -> CompositionSpec:
     """SECURITY: bound the keys that place a photo, for an UNTRUSTED manifest-derived
     spec (order photos, B1). A hotspot's `box` is {"dx_in","dy_in"}, finite numbers whose
@@ -541,7 +534,7 @@ def bound_photo_keys(spec: CompositionSpec) -> CompositionSpec:
         box = hs.get("box")
         if "box" in hs:
             if (isinstance(box, dict)
-                    and _finite_number(box.get("dx_in")) and _finite_number(box.get("dy_in"))
+                    and finite_number(box.get("dx_in")) and finite_number(box.get("dy_in"))
                     and abs(box["dx_in"]) <= limit and abs(box["dy_in"]) <= limit):
                 hs["box"] = {"dx_in": box["dx_in"], "dy_in": box["dy_in"]}
             else:
@@ -549,7 +542,7 @@ def bound_photo_keys(spec: CompositionSpec) -> CompositionSpec:
         crop = hs.get("crop")
         if "crop" in hs:
             if (isinstance(crop, dict)
-                    and _finite_number(crop.get("cx")) and _finite_number(crop.get("cy"))
+                    and finite_number(crop.get("cx")) and finite_number(crop.get("cy"))
                     and 0 <= crop["cx"] <= 1 and 0 <= crop["cy"] <= 1):
                 hs["crop"] = {"cx": crop["cx"], "cy": crop["cy"]}
             else:

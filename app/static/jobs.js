@@ -1,5 +1,5 @@
 // jobs.js — one job store and one poll loop over /api/jobs, shared by every async
-// render (final, wallpaper bundle, time-lapse, social kit, in-app mockups). Absorbs the
+// render (final, wallpaper bundle, time-lapse, social kit). Absorbs the
 // old app.js pollJob so the retry policy (600 ms cadence, 20-miss give-up, vanished-job
 // 404) can never drift between flows, and every submit shows up in the Exports center.
 import * as api from './api.js';

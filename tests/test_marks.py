@@ -1,8 +1,12 @@
 # tests/test_marks.py
-# Which hotspots are real marks (viewshed wash, decision 16), and that adding a track
-# or a waypoint never loses one (decision 17).
-from app import marks
-from app.main import ANNOTATION_CARRY_M, WAYPOINT_DEDUP_M, _carry_annotations, _merge_waypoints
+# Which hotspots are real marks, and that adding a track or a waypoint never loses one.
+from app import upload
+from app.upload import (
+    ANNOTATION_CARRY_M,
+    WAYPOINT_DEDUP_M,
+    carry_annotations as _carry_annotations,
+    merge_waypoints as _merge_waypoints,
+)
 from app.ingest import _waypoint_hotspot
 from app.serialize import spec_from_json, spec_to_json
 from app.spec import CompositionSpec
@@ -17,40 +21,29 @@ def _waypoint(x=0.0, y=0.0, label="Camp"):
     return {"x": x, "y": y, "weight": 3, "label": label, "icon": "camp", "mark": True}
 
 
-# ---- decision 16: what a mark is ----
+# ---- what a mark is ----
 
 def test_a_waypoint_is_a_mark():
     from types import SimpleNamespace
     region = SimpleNamespace(crs="EPSG:32610")
     hs = _waypoint_hotspot(region, -120.65, 40.42, "", None)   # unnamed, no symbol
     assert hs["mark"] is True
-    assert marks.is_mark(hs)                                    # named or not
+    assert upload.is_mark(hs)                                    # named or not
 
 def test_an_unnamed_density_spot_is_not():
-    assert not marks.is_mark(_density())
-    assert not marks.is_mark(_density(label="", icon="", photo=""))
-    assert not marks.is_mark(_density(label="   "))
+    assert not upload.is_mark(_density())
+    assert not upload.is_mark(_density(label="", icon="", photo=""))
+    assert not upload.is_mark(_density(label="   "))
 
 def test_naming_a_density_spot_makes_it_a_mark():
-    assert marks.is_mark(_density(label="Rock Lake"))
+    assert upload.is_mark(_density(label="Rock Lake"))
 
 def test_an_old_manifests_named_spot_counts():
     # no `mark` key anywhere: a named spot and a photo spot from an old file count
-    assert marks.is_mark({"x": 1, "y": 2, "weight": 3, "label": "Summit", "icon": "peak"})
-    assert marks.is_mark({"x": 1, "y": 2, "weight": 3, "photo": "data:image/jpeg;base64,AAAA"})
+    assert upload.is_mark({"x": 1, "y": 2, "weight": 3, "label": "Summit", "icon": "peak"})
+    assert upload.is_mark({"x": 1, "y": 2, "weight": 3, "photo": "data:image/jpeg;base64,AAAA"})
 
-def test_observers_are_the_finite_xy_of_each_mark_in_order():
-    spots = [_density(5, 5), _waypoint(10, 20), _density(30, 40, label="A"),
-             _waypoint(10, 20)]                                  # a duplicate stays
-    assert marks.observers(spots) == [(10.0, 20.0), (30.0, 40.0), (10.0, 20.0)]
-
-def test_observers_skip_a_mark_with_no_finite_position():
-    spots = [_waypoint(float("nan"), 1), _waypoint(1, float("inf")),
-             {"label": "no coords"}, {"x": "a", "y": 2, "label": "junk"}, _waypoint(2, 3)]
-    assert marks.observers(spots) == [(2.0, 3.0)]
-
-
-# ---- decision 17: merging waypoints ----
+# ---- merging waypoints ----
 
 def test_a_waypoint_near_a_density_spot_replaces_it():
     out = _merge_waypoints([_density(0, 0)], [_waypoint(300, 0)])
@@ -134,41 +127,20 @@ def test_mark_true_survives_a_manifest_round_trip():
         tracks=[], hotspots=[_waypoint(10, 20, label="")], seed=7)
     back = spec_from_json(spec_to_json(spec))
     assert back.hotspots[0]["mark"] is True
-    assert marks.observers(back.hotspots) == [(10.0, 20.0)]
 
 
-# ---- the same waypoint arriving twice: one rule for an upload and for an order ----
+# ---- the same waypoint arriving twice: one rule ----
 
 def test_the_upload_path_uses_the_shared_same_waypoint_rule():
-    import inspect
-    from app import main
-    assert "is_same_waypoint" in inspect.getsource(main._merge_waypoints)
-    assert not hasattr(main, "WAYPOINT_SAME_M")          # the number lives in app.marks
-    assert marks.WAYPOINT_SAME_M == 1.0
+    # Two waypoints under 1 m apart collapse to one; at 1 m apart they both stay.
+    assert upload.WAYPOINT_SAME_M == 1.0
+    assert len(_merge_waypoints([], [_waypoint(100, 100), _waypoint(100.5, 100.5)])) == 1
+    assert len(_merge_waypoints([], [_waypoint(100, 100), _waypoint(101, 100)])) == 2
 
 
 def test_is_same_waypoint_looks_only_at_waypoints_within_a_metre():
     here = _waypoint(100, 100)
-    assert marks.is_same_waypoint(_waypoint(100.5, 100.5), [here])
-    assert not marks.is_same_waypoint(_waypoint(101, 100), [here])        # exactly 1 m: two marks
-    assert not marks.is_same_waypoint(_waypoint(100, 100), [_density(100, 100)])   # not a waypoint
-    assert not marks.is_same_waypoint(_waypoint(100, 100), [])
-
-
-def test_collapse_keeps_the_first_and_counts_the_rest():
-    a, b, c = _waypoint(0, 0, "A"), _waypoint(0.4, 0.3, "A again"), _waypoint(300, 0, "B")
-    kept, collapsed = marks.collapse_waypoints([a, b, c, _waypoint(300.2, 0.1, "B again")])
-    assert kept == [a, c] and collapsed == 2
-    assert marks.collapse_waypoints([]) == ([], 0)
-
-
-def test_collapse_finds_a_neighbour_across_a_grid_line():
-    kept, collapsed = marks.collapse_waypoints([_waypoint(0.9, 0.9), _waypoint(1.1, 1.1),
-                                                _waypoint(0.05, 0.9)])
-    assert len(kept) == 1 and collapsed == 2
-
-
-def test_collapse_agrees_with_the_upload_merge():
-    pts = [_waypoint(x * 0.37, (x * 7) % 3) for x in range(60)] + [_waypoint(5000, 5000)]
-    kept, _ = marks.collapse_waypoints(pts)
-    assert kept == _merge_waypoints([], pts)
+    assert upload.is_same_waypoint(_waypoint(100.5, 100.5), [here])
+    assert not upload.is_same_waypoint(_waypoint(101, 100), [here])        # exactly 1 m: two marks
+    assert not upload.is_same_waypoint(_waypoint(100, 100), [_density(100, 100)])   # not a waypoint
+    assert not upload.is_same_waypoint(_waypoint(100, 100), [])

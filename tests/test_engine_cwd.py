@@ -16,7 +16,7 @@ def _mount(name):
 
 
 def test_the_studio_mount_is_the_package_static_folder():
-    d = _mount("static").app.directory
+    d = str(_mount("static").app.directory)
     assert os.path.isabs(d)
     assert d == os.path.join(os.path.dirname(os.path.abspath(main.__file__)), "static")
     assert os.path.isfile(os.path.join(d, "index.html"))

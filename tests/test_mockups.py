@@ -1,12 +1,10 @@
 # tests/test_mockups.py
 """The social-preview suite: mockup stills stage the final's OWN pixels as a physical
 object (deterministically -- same input, byte-identical JPEG), the film APNG routes to
-the yawing video twin, the lightsweep relights the real terrain, and the GLB plate is
+the yawing video twin, and the GLB plate is
 a structurally sound model. Share-class assets: nothing here carries a manifest."""
 import io
 import json
-import math
-import os
 import struct
 
 import numpy as np
@@ -15,7 +13,7 @@ from PIL import Image, ImageDraw
 from PIL.PngImagePlugin import PngInfo
 
 from scripts.render_mockups import (
-    MockupError, PAPER, SIZES, VARIANTS, WALL, caption_text, expected_video_ticks,
+    MockupError, PAPER, SIZES, VARIANTS, caption_text, expected_video_ticks,
     load_final, render_mockup, write_depth_map, write_jpeg, yaw_at_tick, _wall,
     _yaw_quad,
 )
@@ -251,51 +249,6 @@ def test_depth_map(tmp_path):
     assert open(out, "rb").read() == open(str(tmp_path / "depth2.png"), "rb").read()
 
 
-# ---- lightsweep ----
-
-def _lightsweep_spec():
-    from app.regions import discover
-    from app.density import hotspots
-    from scripts.render_asset_farm import _synth_tracks, _base_spec
-    region = discover("regions")["lassen_ca"]
-    tracks = _synth_tracks(region)
-    spots = hotspots(tracks, region.cfg["bounds"])
-    return _base_spec(region, tracks, spots), region
-
-
-def test_lightsweep_starts_home_and_counts():
-    # the sweep is anchored at the region's own light azimuth, so frame 0 is
-    # pixel-equal to the plain render -- the honesty of the effect: only the
-    # light moves, never the artwork
-    from scripts.render_lightsweep import sweep_frames, AZ_STEPS
-    from app import render
-    spec, region = _lightsweep_spec()
-    frames = list(sweep_frames(spec, 24, region.dir, region.cfg))
-    assert len(frames) == AZ_STEPS
-    direct = render.rasterize(spec, dpi=24, region_dir=region.dir, cfg=region.cfg)
-    assert np.array_equal(np.asarray(frames[0]), np.asarray(direct))
-
-
-def test_lightsweep_two_runs_byte_equal(tmp_path):
-    pytest.importorskip("imageio_ffmpeg")
-    from scripts.render_lightsweep import sweep_mp4
-    spec, region = _lightsweep_spec()
-    a = sweep_mp4(spec, 16, region.dir, region.cfg)
-    b = sweep_mp4(spec, 16, region.dir, region.cfg)
-    assert a == b and a[4:8] == b"ftyp"
-
-
-def test_lightsweep_cli_refuses_non_png(tmp_path, capsys):
-    # a JPEG export must get an honest "not a PNG", not the embed_spec wild-goose
-    # chase (no toggle will ever put a zTXt manifest in a JPEG)
-    from scripts.render_lightsweep import main
-    junk = tmp_path / "junk.png"
-    junk.write_text("not an image")
-    rc = main([str(junk), "--region-dir", REGION_DIR])
-    err = capsys.readouterr().err
-    assert rc == 2
-    assert "not a PNG" in err
-    assert "embed_spec" not in err
 
 
 # ---- GLB ----
@@ -377,24 +330,6 @@ def test_farm_failed_model_leaves_no_truncated_glb(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         _model(str(tmp_path))
     assert not (tmp_path / "mockup_plate.glb").exists()
-
-
-def test_farm_failed_lightsweep_leaves_no_truncated_mp4(tmp_path, monkeypatch):
-    # same guarantee for the farm's slowest job: an ffmpeg death mid-encode must
-    # not leave a 0-byte lightsweep.mp4 that reads as a finished asset
-    import scripts.render_lightsweep as ls
-    import scripts.render_asset_farm as farm
-    from app.regions import discover
-
-    def _boom(spec, dpi, region_dir, cfg):
-        raise RuntimeError("ffmpeg died")
-
-    monkeypatch.setattr(ls, "sweep_mp4", _boom)
-    monkeypatch.setattr(farm.timelapse, "MP4_AVAILABLE", True)
-    region = discover("regions")["lassen_ca"]
-    with pytest.raises(RuntimeError):
-        farm._lightsweep(region, [], [], str(tmp_path))
-    assert not (tmp_path / "lightsweep.mp4").exists()
 
 
 def test_farm_all_skipped_run_leaves_index_alone(tmp_path, monkeypatch):

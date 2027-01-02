@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from app import panels, render
+from app import fonts as font_mod, furniture, markers, panels, photopaint, placenames, render, terrain
+from app.canvas import Box, Canvas, Sheet
 from app.spec import CompositionSpec
 from tests.conftest import synthetic_region
 
@@ -53,7 +54,7 @@ def _band(tmp_path, n=3, side="top", **kw):
 def _overlays(spec, dpi):
     w, h = spec.pixel_size(dpi)
     blank = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    return np.asarray(render._paint_overlays(blank, spec, np.zeros((h, w)), w, h, dpi))
+    return np.asarray(render.overlays(blank, Sheet.of(spec, dpi), np.zeros((h, w))))
 
 
 def _boxes(out, n):
@@ -68,7 +69,11 @@ def _boxes(out, n):
 
 def _keepout(spec, dpi):
     w, h = spec.pixel_size(dpi)
-    return render._label_keepout(spec, ImageDraw.Draw(Image.new("RGBA", (w, h))), w, h, dpi)
+    return placenames.sheet_keepout(spec, Canvas.of(spec, dpi), Box(0, 0, w, h))
+
+
+def _band_height_in(spec):
+    return photopaint.band_height_in(spec.photo_frame_style, spec.photo_box_in, spec.label_pt)
 
 
 def test_band_draws_numbered_boxes_across_the_top(tmp_path, monkeypatch):
@@ -83,8 +88,8 @@ def test_band_draws_numbered_boxes_across_the_top(tmp_path, monkeypatch):
     monkeypatch.setattr(ImageDraw.ImageDraw, "text", spy)
     out = _overlays(spec, dpi)
     w, h = spec.pixel_size(dpi)
-    band_px = render.band_height_in(spec) * dpi
-    inset = render.KEYLINE_INSET_IN * dpi
+    band_px = _band_height_in(spec) * dpi
+    inset = furniture.KEYLINE_INSET_IN * dpi
     boxes = _boxes(out, 3)
     side = round(spec.photo_box_in * dpi)
     for x0, y0, x1, y1 in boxes:
@@ -101,16 +106,16 @@ def test_band_draws_numbered_boxes_across_the_top(tmp_path, monkeypatch):
 
 def test_band_height_is_physical_and_holds_the_band(tmp_path):
     spec = _band(tmp_path, 3, "top", keyline=False)
-    m = render._photo_frame_fracs(spec.photo_frame_style)
-    caption = spec.label_pt * render.PHOTO_CAPTION_LINE_EM / 72.0
-    want = spec.photo_box_in * (1 + m[1] + m[2]) + 2 * render.BAND_PAD_IN + caption
-    assert render.band_height_in(spec) == pytest.approx(want)
-    assert render.BAND_PAD_IN == 0.25
+    m = photopaint.frame_fractions(spec.photo_frame_style)
+    caption = spec.label_pt * photopaint.CAPTION_LINE_EM / 72.0
+    want = spec.photo_box_in * (1 + m[1] + m[2]) + 2 * photopaint.BAND_PAD_IN + caption
+    assert _band_height_in(spec) == pytest.approx(want)
+    assert photopaint.BAND_PAD_IN == 0.25
     # no dpi in it: the same inches at a proof and at a final
     for dpi in (20, 40):
-        rect = [r for r in _keepout(spec, dpi) if r[1] == round(render.KEYLINE_INSET_IN * dpi)]
+        rect = [r for r in _keepout(spec, dpi) if r[1] == round(furniture.KEYLINE_INSET_IN * dpi)]
         assert rect, dpi                                        # the band is a label keep-out
-        assert rect[0][3] - rect[0][1] == pytest.approx(render.band_height_in(spec) * dpi, abs=1)
+        assert rect[0][3] - rect[0][1] == pytest.approx(_band_height_in(spec) * dpi, abs=1)
 
 
 def test_a_crowded_band_shrinks_its_boxes_to_one_row(tmp_path):
@@ -122,34 +127,34 @@ def test_a_crowded_band_shrinks_its_boxes_to_one_row(tmp_path):
     assert len({b[1] for b in boxes}) == 1
     for a, b in zip(boxes, boxes[1:]):
         assert a[2] < b[0]                                     # no two boxes touch
-    assert boxes[-1][2] < w - render.KEYLINE_INSET_IN * dpi
+    assert boxes[-1][2] < w - furniture.KEYLINE_INSET_IN * dpi
 
 
 def test_a_bottom_band_moves_the_furniture_to_the_upper_left(tmp_path):
     dpi = 30
     spec = _band(tmp_path, 3, "bottom", compass=True, profile=True)
     w, h = spec.pixel_size(dpi)
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-    stack = render._furniture_stack_rects(spec, d, 0, h, dpi, ty0=0)
-    m = render._title_block_metrics(spec, d, dpi)
-    title = [r for r in stack if r[2] - r[0] >= m["bw"]][0]
+    canvas = Canvas.of(spec, dpi)
+    corner = furniture.stack(spec, canvas, canvas.box)
+    stack = corner.boxes
+    title = [r for r in stack if r[2] - r[0] >= corner.cartouche.box.width][0]
     assert title[3] < h / 3 and title[0] == 0                   # top third, left edge
     assert all(r[3] < h / 2 for r in stack)                     # the compass too
     rects = _keepout(spec, dpi)
     assert all(r in rects for r in stack)                       # labels avoid its new place
-    strip = render._profile_rect(spec, d, (0, 0, w, h), dpi)
+    strip = furniture.profile_rect(spec, canvas, canvas.box, corner)
     assert strip in rects and strip[1] >= max(r[3] for r in stack)   # the strip under it
     assert strip[3] < h / 2
     out = _overlays(spec, dpi)
     painted = np.any(out[..., :3] != 128, axis=2)
     tx0, ty0, tx1, ty1 = title
     assert painted[ty0:ty1, tx0:tx1].any()                      # the cartouche is drawn there
-    inset = round(render.KEYLINE_INSET_IN * dpi)
+    inset = round(furniture.KEYLINE_INSET_IN * dpi)
     for x0, y0, x1, y1 in _boxes(out, 3):
-        assert y0 > h - inset - render.band_height_in(spec) * dpi   # the band at the bottom
+        assert y0 > h - inset - _band_height_in(spec) * dpi   # the band at the bottom
     # the lower left is free of furniture down to the band (the spots' marks sit on
     # the middle row, so the check starts below them)
-    band_top = round(h - inset - render.band_height_in(spec) * dpi)
+    band_top = round(h - inset - _band_height_in(spec) * dpi)
     below_marks = h // 2 + round(spec.marker_diameter_in * dpi)
     assert not painted[below_marks:band_top - 1, inset + 2:w // 3].any()
 
@@ -158,14 +163,14 @@ def test_a_top_band_or_no_band_leaves_the_furniture_where_it_is(tmp_path):
     dpi = 30
     plain = _sheet([], compass=True, profile=True)
     top = _band(tmp_path, 3, "top", compass=True, profile=True)
-    w, h = plain.pixel_size(dpi)
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-    assert (render._furniture_stack_rects(top, d, 0, h, dpi)
-            == render._furniture_stack_rects(plain, d, 0, h, dpi))
-    assert render._profile_rect(top, d, (0, 0, w, h), dpi) == render._profile_rect(
-        plain, d, (0, 0, w, h), dpi)
+    canvas = Canvas.of(plain, dpi)
+    plain_corner = furniture.stack(plain, canvas, canvas.box)
+    top_corner = furniture.stack(top, canvas, canvas.box)
+    assert top_corner.boxes == plain_corner.boxes
+    assert (furniture.profile_rect(top, canvas, canvas.box, top_corner)
+            == furniture.profile_rect(plain, canvas, canvas.box, plain_corner))
     a, b = _overlays(plain, dpi), _overlays(top, dpi)
-    for x0, y0, x1, y1 in render._furniture_stack_rects(plain, d, 0, h, dpi):
+    for x0, y0, x1, y1 in plain_corner.boxes:
         assert np.array_equal(a[y0:y1, x0:x1], b[y0:y1, x0:x1])   # the same pixels
     # the band fields with no photo change nothing at all
     for side in ("top", "bottom"):
@@ -181,7 +186,7 @@ def test_band_avoids_seams_on_a_set(tmp_path):
     spec = replace(spec, hotspots=_spots(spec, _photos(tmp_path, 7)), photo_layout="band")
     out = _overlays(spec, dpi)
     boxes = _boxes(out, 7)
-    seams = panels.seam_bands_px(spec, dpi, round(render.GEO_EDGE_IN * dpi))
+    seams = panels.seam_bands_px(spec, dpi, round(placenames.EDGE_IN * dpi))
     for x0, y0, x1, y1 in boxes:
         for s0, _, s1, _ in seams:
             assert x1 < s0 or x0 >= s1                           # no box crosses a seam band
@@ -198,7 +203,7 @@ def test_band_caption_sits_under_its_box(tmp_path):
     spec = replace(spec, hotspots=hs, photo_layout="band")
     out = _overlays(spec, dpi)
     boxes = _boxes(out, 2)
-    plate = np.all(out[..., :3] == render.LABEL_PLATE, axis=2)
+    plate = np.all(out[..., :3] == furniture.PLATE, axis=2)
     for x0, y0, x1, y1 in boxes:
         below = plate[y1 + 1:y1 + round(0.6 * dpi), x0:x1 + 1]
         assert below.any()                                       # a caption plate under it
@@ -231,8 +236,8 @@ def test_occupancy_marks_routes_and_furniture(monkeypatch):
 
     def no_relief(*a, **kw):
         raise AssertionError("occupancy painted the relief")
-    monkeypatch.setattr(render, "_relief_or_override", no_relief)
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
+    monkeypatch.setattr(terrain, "shaded_relief", no_relief)
+    occ = render.occupancy(spec, dpi)
     w, h = spec.pixel_size(dpi)
     assert occ.size_px == (w, h) and occ.route.shape == (h, w) and occ.route.dtype == bool
     assert occ.dpi == 20.0
@@ -240,40 +245,25 @@ def test_occupancy_marks_routes_and_furniture(monkeypatch):
         occ.dpi = 30
     # the route, grown by the clearance: the track runs across the middle row
     assert occ.route[h // 2, w // 2]
-    reach = render.PHOTO_ROUTE_CLEARANCE_IN * dpi
+    reach = photopaint.ROUTE_CLEARANCE_IN * dpi
     col = np.nonzero(occ.route[:, w // 2])[0]
     assert col.max() - col.min() + 1 >= 2 * reach
     assert not occ.route[h // 4, w // 2] and not occ.route[:, :round(w * 0.05)].any()
     # the furniture: every label keep-out rect, the title block among them
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
-    stack = render._furniture_stack_rects(spec, d, 0, h, dpi)
-    m = render._title_block_metrics(spec, d, dpi)
-    assert any(r[2] - r[0] >= m["bw"] for r in occ.rects)        # the title block
-    assert all(r in occ.rects for r in stack)
+    canvas = Canvas.of(spec, dpi)
+    corner = furniture.stack(spec, canvas, canvas.box)
+    assert any(r[2] - r[0] >= corner.cartouche.box.width for r in occ.rects)
+    assert all(r in occ.rects for r in corner.boxes)
     assert occ.trim_px == (0, 0, w, h)
 
 
 def test_occupancy_of_a_bleed_sheet_reports_its_trim():
     spec = _region_spec(bleed_in=0.125)
     dpi = 20
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
+    occ = render.occupancy(spec, dpi)
     w, h = spec.pixel_size(dpi)
     b = round(0.125 * dpi)
     assert occ.size_px == (w, h) and occ.trim_px == (b, b, w - b, h - b)
-
-
-def test_occupancy_follows_the_route_under_high_relief():
-    # the route under the plan-oblique warp: the cheap context must register exactly
-    # with the painted one
-    spec = _region_spec(oblique=0.8)
-    dpi = 12
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
-    _, ctx, _ = render._paint_terrain(spec, dpi, REGION_DIR, _cfg(), hydro={"lakes": [], "rivers": []})
-    assert ctx is not None
-    cheap = render._oblique_ctx(spec, dpi, REGION_DIR, _cfg())
-    assert np.array_equal(cheap.winner, ctx.winner) and cheap.s == ctx.s
-    flat = render.occupancy(replace(spec, oblique=0.0), REGION_DIR, dpi, cfg=_cfg())
-    assert not np.array_equal(occ.route, flat.route)              # the warp moved the route
 
 
 # --- final fix A1: place names keep out from under open-ground photo boxes ---------------
@@ -294,13 +284,20 @@ def _name_at(spot):
          "coords": [[spot["x"], spot["y"]]]}]}
 
 
+def _named(img, spot, spec):
+    """The sheet, at 40 dpi, with the one name at `spot`."""
+    canvas = Canvas.of(spec, 40)
+    return placenames.draw(img, placenames.candidates(_name_at(spot), None, canvas), spec,
+                           canvas, canvas.box)
+
+
 def _frame_px(spec, dpi):
-    """The painted frame of the one photo: where _draw_photos puts its pixels."""
+    """The painted frame of the one photo: where photopaint.draw puts its pixels."""
     w, h = spec.pixel_size(dpi)
-    out = np.asarray(render._draw_photos(Image.new("RGBA", (w, h), (128, 128, 128, 255)),
-                                         spec, w, h, dpi))
+    out = np.asarray(photopaint.draw(Image.new("RGBA", (w, h), (128, 128, 128, 255)),
+                                 spec, Canvas.of(spec, dpi), Box(0, 0, w, h)))
     solid = np.zeros(out.shape[:2], bool)
-    for rgb in (render.PHOTO_FRAME, render.PHOTO_EDGE, COLOURS[0]):  # mat, keyline, photo
+    for rgb in (furniture.PLATE, photopaint.EDGE, COLOURS[0]):  # mat, keyline, photo
         solid |= np.all(out[..., :3] == rgb, axis=2)
     ys, xs = np.nonzero(solid)
     return xs.min(), ys.min(), xs.max(), ys.max()
@@ -311,16 +308,16 @@ def fonts(request, monkeypatch):
     """The host's faces, then the faces CI has (no Georgia): the labels are a different
     size, so the same name can land in a different slot. Both must keep clear of a frame."""
     if request.param == "fallback_fonts":
-        real = render.ImageFont.truetype
+        real = font_mod.ImageFont.truetype
 
         def truetype(name, *a, **k):
             if name in ("Georgia.ttf", "DejaVuSerif.ttf", "DejaVuSans.ttf"):
                 raise OSError("cannot open resource")
             return real(name, *a, **k)
-        monkeypatch.setattr(render.ImageFont, "truetype", truetype)
-        render._font_local.fonts = {}
+        monkeypatch.setattr(font_mod.ImageFont, "truetype", truetype)
+        font_mod.clear_cache()
     yield request.param
-    render._font_local.fonts = {}
+    font_mod.clear_cache()
 
 
 @pytest.mark.parametrize("place", ["anchor", "smart"])
@@ -329,15 +326,13 @@ def test_a_name_under_an_open_photo_box_is_moved_or_dropped(tmp_path, place, fon
     spec, spot = _boxed_sheet(tmp_path, label_place=place)
     w, h = spec.pixel_size(dpi)
     blank = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    out = np.asarray(render._draw_labels(blank.copy(), _name_at(spot),
-                                         {"lakes": [], "rivers": []}, spec, w, h, dpi))
+    out = np.asarray(_named(blank.copy(), spot, spec))
     x0, y0, x1, y1 = _frame_px(spec, dpi)
     inked = np.any(out[..., :3] != 128, axis=2)
     assert not inked[y0:y1 + 1, x0:x1 + 1].any()
     # without the photo the name sits on its spot: the keep-out is what moved it
     bare = replace(spec, hotspots=[])
-    out = np.asarray(render._draw_labels(blank.copy(), _name_at(spot),
-                                         {"lakes": [], "rivers": []}, bare, w, h, dpi))
+    out = np.asarray(_named(blank.copy(), spot, bare))
     assert np.any(out[..., :3] != 128, axis=2)[y0:y1 + 1, x0:x1 + 1].any()
 
 
@@ -351,8 +346,7 @@ def test_a_smart_leader_and_its_dot_stay_off_an_open_photo_frame(tmp_path, dx_fr
     x0, y0, x1, y1 = _frame_px(spec, dpi)
     near = {"x": spot["x"] + dx_frac * (spec.crop[2] - spec.crop[0]), "y": spot["y"]}
     blank = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    out = np.asarray(render._draw_labels(blank, _name_at(near),
-                                         {"lakes": [], "rivers": []}, spec, w, h, dpi))
+    out = np.asarray(_named(blank, near, spec))
     inked = np.any(out[..., :3] != 128, axis=2)
     assert not inked[y0:y1 + 1, x0:x1 + 1].any()
 
@@ -360,13 +354,11 @@ def test_a_smart_leader_and_its_dot_stay_off_an_open_photo_frame(tmp_path, dx_fr
 def test_a_photo_less_sheet_has_no_photo_frames_to_keep_labels_from(tmp_path):
     spec, spot = _boxed_sheet(tmp_path, label_place="smart")
     w, h = spec.pixel_size(40)
-    assert len(render._photo_frame_rects(spec, w, h, 40)) == 1
+    assert len(photopaint.open_frames(spec, Canvas.of(spec, 40), Box(0, 0, w, h))) == 1
     bare = replace(spec, hotspots=[])
-    assert render._photo_frame_rects(bare, w, h, 40) == []
+    assert photopaint.open_frames(bare, Canvas.of(bare, 40), Box(0, 0, w, h)) == []
     # and the name sits on its spot, centred, with no leader: smart placement is unchanged
-    out = np.asarray(render._draw_labels(Image.new("RGBA", (w, h), (128, 128, 128, 255)),
-                                         _name_at(spot), {"lakes": [], "rivers": []},
-                                         bare, w, h, 40))
+    out = np.asarray(_named(Image.new("RGBA", (w, h), (128, 128, 128, 255)), spot, bare))
     ys, xs = np.nonzero(np.any(out[..., :3] != 128, axis=2))
     assert xs.min() < w / 2 < xs.max() and ys.min() < h / 2 < ys.max()
 
@@ -374,20 +366,20 @@ def test_a_photo_less_sheet_has_no_photo_frames_to_keep_labels_from(tmp_path):
 def test_the_layout_occupancy_never_holds_its_own_boxes(tmp_path):
     dpi = 30
     spec, _ = _boxed_sheet(tmp_path)
-    occ = render.occupancy(spec, REGION_DIR, dpi, cfg=_cfg())
-    bare = render.occupancy(replace(spec, hotspots=[]), REGION_DIR, dpi, cfg=_cfg())
+    occ = render.occupancy(spec, dpi)
+    bare = render.occupancy(replace(spec, hotspots=[]), dpi)
     assert occ.rects == bare.rects
 
 
 # --- final fix M8 and M9 -----------------------------------------------------------------
 
-def test_the_lower_left_stack_top_refuses_a_bottom_band(tmp_path):
-    spec = _band(tmp_path, 2, "bottom")
-    d = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    with pytest.raises(ValueError):
-        render._furniture_stack_top(spec, d, 1000, 30)
-    top = _band(tmp_path, 2, "top")                 # the lower-left stack: an answer
-    assert 0 < render._furniture_stack_top(top, d, 1000, 30) < 1000
+def test_profile_strip_clears_the_corner_stack_at_either_end(tmp_path):
+    bottom = _band(tmp_path, 2, "bottom", profile=True)
+    top = _band(tmp_path, 2, "top", profile=True)
+    cb, ct = Canvas.of(bottom, 30), Canvas.of(top, 30)
+    sb, st = furniture.stack(bottom, cb, cb.box), furniture.stack(top, ct, ct.box)
+    assert furniture.profile_rect(bottom, cb, cb.box, sb).y0 >= sb.bottom
+    assert furniture.profile_rect(top, ct, ct.box, st).y1 <= st.top
 
 
 def test_band_numbers_follow_the_hotspot_order_not_the_object(tmp_path, monkeypatch):
@@ -396,10 +388,10 @@ def test_band_numbers_follow_the_hotspot_order_not_the_object(tmp_path, monkeypa
     twin = {**same, "x": same["x"] + 2000.0}
     spec = replace(spec, hotspots=[same, twin, same])   # one dict object twice
     drawn = []
-    real = render._draw_number
-    monkeypatch.setattr(render, "_draw_number",
-                        lambda d, text, *a, **k: (drawn.append(text), real(d, text, *a, **k)))
+    real = furniture.draw_number
+    monkeypatch.setattr(furniture, "draw_number",
+                        lambda d, n, *a: (drawn.append(n), real(d, n, *a)))
     w, h = spec.pixel_size(30)
-    render._draw_markers(Image.new("RGBA", (w, h), (128, 128, 128, 255)), spec,
-                         np.ones((h, w)), w, h, 30)
-    assert sorted(drawn) == ["1", "2", "3"]
+    markers.draw(Image.new("RGBA", (w, h), (128, 128, 128, 255)), spec,
+                 Canvas.of(spec, 30), np.ones((h, w)))
+    assert sorted(drawn) == [1, 2, 3]

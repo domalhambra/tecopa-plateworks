@@ -132,10 +132,7 @@ export async function proof(sessionId, cropOv, printW, printH,
     marker_size_in: style.marker, marker_ring: style.ring,
     photo_style: style.photoStyle, furniture_scale: style.furniture,
     terrain_depth: style.terrain, shadow_strength: style.shadow,
-    oblique: style.oblique,
     soft_light: style.softLight, haze_strength: style.haze,
-    // the wash: 0 is off, so the switch decides and the slider only sets how far
-    viewshed: style.viewshedOn ? style.viewshed : 0,
     water_depth: style.waterDepth, dry_lakes: style.dryLakes,
     // Journey Light: light_mode + the sun (hour from the scrubber, or explicit az/alt on
     // the continue-restore path), the golden grade, the elevation profile, and coloring.
@@ -223,22 +220,6 @@ export async function reprint(file, { format = 'png', embedSpec = true } = {}) {
   if (ct.includes('application/json')) return { job: (await res.json()).job };
   const filename = dispositionFilename(res.headers.get('Content-Disposition')) || `tecopa.${format}`;
   return { blob: await res.blob(), filename };
-}
-
-// Wall-art mockups: stage a finished poster (or film) as photographed objects (the
-// embossed Plate, the matted Frame) for social. Stateless — send the final's bytes.
-// Returns { job } (poll like any render); the result is one zip of JPEGs/MP4s.
-export async function submitMockups(file, { variants = 'plate,frame',
-                                            sizes = '1080x1080,1080x1350',
-                                            video = false, caption = true } = {}) {
-  const fd = new FormData();
-  fd.append('file', file);
-  fd.append('variants', variants);
-  fd.append('sizes', sizes);
-  fd.append('video', video ? 'true' : 'false');
-  fd.append('caption', caption ? 'true' : 'false');
-  const res = await fetch('/api/mockups/submit', { method: 'POST', body: fd });
-  return asJson(res);   // { job }
 }
 
 export async function jobStatus(jid) {

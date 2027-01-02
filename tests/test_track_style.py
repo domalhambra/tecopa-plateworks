@@ -5,7 +5,8 @@
 import numpy as np
 from PIL import Image
 from app.spec import CompositionSpec
-from app import render
+from app import render, route
+from app.canvas import Canvas
 
 
 def _spec(tracks, **kw):
@@ -20,13 +21,15 @@ LINE = np.array([[100.0, 500.0], [900.0, 500.0]])   # horizontal, mid-canvas
 
 def _gold_band_height(out, col, tol):
     """Count pixels in one column whose color is within tol of the track ink."""
-    d = np.linalg.norm(out[:, col, :].astype(float) - np.array(render.TRACK_INK, float), axis=1)
+    d = np.linalg.norm(out[:, col, :].astype(float) - np.array(route.TRACK_INK, float), axis=1)
     return int((d < tol).sum())
 
 
 def _ink(tracks, dpi=300, w=400, h=400, **kw):
     flat = np.full((h, w, 3), 128, np.uint8)
-    return render._ink_tracks(flat, _spec(tracks, **kw), w, h, dpi)
+    spec = _spec(tracks, **kw)
+    canvas = Canvas(spec.crop, w, h, dpi)
+    return route.ink(flat, spec, route.strands(spec, canvas, route.journeys(spec), None))
 
 
 def test_single_pass_track_is_near_solid_gold():
@@ -35,7 +38,7 @@ def test_single_pass_track_is_near_solid_gold():
     assert _gold_band_height(out, 200, tol=70) >= 7
     # ...and NEAR-SOLID, not a wash: the core must sit close to the ink color.
     # (The old K=1.15 single-pass opacity ~0.65 measures ~42 here; near-solid ~16.)
-    core = np.linalg.norm(out[200, 200].astype(float) - np.array(render.TRACK_INK, float))
+    core = np.linalg.norm(out[200, 200].astype(float) - np.array(route.TRACK_INK, float))
     assert core < 30, f"line core {core:.0f} from ink -- a wash, not near-solid"
 
 
@@ -67,15 +70,19 @@ def test_casing_is_light_paper_halo():
     # the halo flanking the gold must be CLEARLY lighter than the background
     out = _ink([LINE])
     col = out[:, 200, :].astype(int)
-    rows = np.where(np.linalg.norm(col - np.array(render.TRACK_INK), axis=1) < 70)[0]
+    rows = np.where(np.linalg.norm(col - np.array(route.TRACK_INK), axis=1) < 70)[0]
     above = col[rows.min() - 3]                  # sample just outside the gold edge
     assert above.sum() > 3 * 140, f"halo {above} is not a light paper halo"
+
+
+def _pins(img, spec, w, h):
+    return route.pins(img, spec, Canvas(spec.crop, w, h, 300), route.journeys(spec))
 
 
 def test_terminus_pins_drawn_at_track_ends():
     w = h = 400
     img = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    img = render._draw_termini(img, _spec([LINE]), w, h, dpi=300)
+    img = _pins(img, _spec([LINE]), w, h)
     out = np.asarray(img.convert("RGB")).astype(int)
     # endpoints (100,500) and (900,500) in the (0,0,1000,1000) crop -> px (40,200),(360,200);
     # pin radius is now marker-scaled (~15 px at 300 dpi), so probe a wider patch.
@@ -94,7 +101,7 @@ def test_termini_are_per_journey_not_per_segment():
             np.array([[700.0, 500.0], [900.0, 500.0]])]
     w = h = 400
     img = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    img = render._draw_termini(img, _spec(segs, track_days=["2024-06-01"] * 3), w, h, dpi=300)
+    img = _pins(img, _spec(segs, track_days=["2024-06-01"] * 3), w, h)
     out = np.asarray(img.convert("RGB")).astype(int)
     for cx, expect in ((40, True), (360, True), (160, False), (280, False)):
         patch = out[178:222, cx - 22:cx + 22]
@@ -109,7 +116,7 @@ def test_out_of_frame_terminus_skipped_not_crash():
     w = h = 400
     off = np.array([[-500.0, 500.0], [2000.0, 500.0]])       # both ends outside the crop
     img = Image.new("RGBA", (w, h), (128, 128, 128, 255))
-    render._draw_termini(img, _spec([off]), w, h, dpi=300)   # must not raise
+    _pins(img, _spec([off]), w, h)   # must not raise
 
 
 def test_track_color_swatch_honored():
@@ -118,13 +125,13 @@ def test_track_color_swatch_honored():
     out = _ink([LINE], track_rgb=rust)
     core = out[200, 200].astype(float)
     assert np.linalg.norm(core - np.array(rust)) < 30, f"core {core} not rust"
-    assert np.linalg.norm(core - np.array(render.TRACK_INK)) > 60, "still gold"
+    assert np.linalg.norm(core - np.array(route.TRACK_INK)) > 60, "still gold"
 
 
 def test_track_halo_zero_removes_outline():
     # halo slider at 0: the pixels flanking the line stay background, not paper
     out = _ink([LINE], track_halo=0.0)
     col = out[:, 200, :].astype(int)
-    rows = np.where(np.linalg.norm(col - np.array(render.TRACK_INK), axis=1) < 70)[0]
+    rows = np.where(np.linalg.norm(col - np.array(route.TRACK_INK), axis=1) < 70)[0]
     above = col[rows.min() - 3]
     assert abs(int(above.sum()) - 3 * 128) < 30, f"halo still present: {above}"

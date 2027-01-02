@@ -159,7 +159,8 @@ def test_keyline_off_leaves_the_sheet_unframed():
                                      region_dir=REGION_DIR, hydro=nw), int)
     off = np.asarray(render.rasterize(_region_spec(keyline=False), dpi=96,
                                       region_dir=REGION_DIR, hydro=nw), int)
-    inset = round(render.KEYLINE_INSET_IN * 96)
+    from app import furniture
+    inset = round(furniture.KEYLINE_INSET_IN * 96)
     w, h = on.shape[1], on.shape[0]
     # the two renders differ, and ONLY on the keyline ring (the frame is the sole
     # element the toggle controls) -- terrain brightness plays no part in the check

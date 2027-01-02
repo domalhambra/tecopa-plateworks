@@ -16,8 +16,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from app import provenance, render, timelapse
-from app.spec import CompositionSpec
+from app import provenance, render, timelapse, route
+from app.spec import CompositionSpec, SpecError
 
 REGION_DIR = "regions/lassen_ca"
 
@@ -113,7 +113,7 @@ def test_frame_plan_leader_and_canonical_last():
     spec = _spec(n_journeys=4)
     plan = timelapse.frame_plan(spec, max_frames=40)
     assert plan[0] == []                                   # leader: bare terrain
-    assert plan[-1] == render._journey_groups(spec)        # last == canonical full (byte-eq)
+    assert plan[-1] == route.journeys(spec)        # last == canonical full (byte-eq)
     # cumulative and monotonic
     counts = [len(p) for p in plan]
     assert counts == sorted(counts) and counts[-1] == 4
@@ -123,7 +123,7 @@ def test_frame_plan_reveals_in_day_order_dayless_last():
     # day-less journey comes last.
     spec = _spec(n_journeys=4, days=["2024-08-01", "2024-05-01", None, "2024-06-01"])
     plan = timelapse.frame_plan(spec, max_frames=40)
-    groups = render._journey_groups(spec)
+    groups = route.journeys(spec)
     # the first revealed journey (plan[1]) is the earliest-dated one (2024-05-01 -> idx 1)
     first_revealed = plan[1][0]
     assert first_revealed == groups[1]
@@ -135,11 +135,11 @@ def test_frame_plan_bins_to_max_frames():
     spec = _spec(n_journeys=30)
     plan = timelapse.frame_plan(spec, max_frames=10)
     assert len(plan) <= 10
-    assert plan[-1] == render._journey_groups(spec)        # full poster still last
+    assert plan[-1] == route.journeys(spec)        # full poster still last
     assert plan[0] == []
 
 def test_frame_plan_degenerate_cases():
-    assert timelapse.frame_plan(_spec(n_journeys=1), 40) == [[], render._journey_groups(_spec(1))]
+    assert timelapse.frame_plan(_spec(n_journeys=1), 40) == [[], route.journeys(_spec(1))]
     # max_frames=2 -> leader + full only
     p = timelapse.frame_plan(_spec(n_journeys=8), max_frames=2)
     assert len(p) == 2 and p[0] == [] and len(p[1]) == 8
@@ -282,15 +282,14 @@ def test_submit_pacing_bounds_are_422(bad):
 def test_animation_ceiling_rejects_an_oversize_film():
     # the total-pixel ceiling (frames x w x h) guards the worker: unit-test the helper
     # directly -- a real film big enough to breach 600 MP is too slow for the suite.
-    from fastapi import HTTPException
-    from app.main import _animation_ceiling_or_422, MAX_ANIMATION_PIXELS
+    from app import film
     spec = _spec(n_journeys=10)                            # 11 frames (leader + 10)
     w, h = spec.pixel_size(800)                            # 9x12 in @ 800 dpi -> ~69 MP
-    assert 11 * w * h > MAX_ANIMATION_PIXELS
-    with pytest.raises(HTTPException):
-        _animation_ceiling_or_422(spec, 800, 40)
+    assert 11 * w * h > film.MAX_PIXELS
+    with pytest.raises(SpecError):
+        film.frame_count(spec, 800, film.Pacing(40))
     # a sane target passes and returns the frame count
-    assert _animation_ceiling_or_422(spec, 96, 40) == 11
+    assert film.frame_count(spec, 96, film.Pacing(40)) == 11
 
 def test_submit_dpi_out_of_range_is_422():
     c = _client()
@@ -486,21 +485,20 @@ def test_worker_honors_max_frames_not_the_default():
     # NO plan, so it always rendered DEFAULT_MAX_FRAMES (40) and bypassed the ceiling the
     # submit path checked against the requested max_frames. With many journeys and a small
     # max_frames, the encoded APNG must have the ceiling-checked frame count, not 40.
-    from app import main as _main
+    from app import film
     spec = _spec(n_journeys=30)                            # 30 day-distinct journeys
-    pacing = {"max_frames": 5, "step_ms": 220, "hold_ms": 2500, "leader_ms": 700}
-    _main._render_timelapse_to_blob(spec, REGION_DIR, "test/tl.png", 90, pacing, [], True)
-    im = Image.open(_main.BLOBS.path("test/tl.png"))
+    made = film.make(spec, 90, film.Pacing(5), film.Archive(None, default_image=False), REGION_DIR)
+    im = Image.open(io.BytesIO(made))
     expected = len(timelapse.frame_plan(spec, 5))
     assert expected <= 5 and im.n_frames == expected      # NOT 31 (the default-40 plan)
 
 def test_reprint_dpi_clamp_rejects_a_crafted_huge_dpi():
     # a crafted animation.dpi beyond the legit film range falls back to the spec's dpi
-    from app.main import _animation_from_manifest_or_422
+    from app import film
     spec = _spec(n_journeys=2)
-    _, dpi, _ = _animation_from_manifest_or_422({"dpi": 5000}, spec)
+    _, dpi, _ = film.from_record({"dpi": 5000}, spec)
     assert dpi == spec.final_dpi()
-    _, dpi2, _ = _animation_from_manifest_or_422({"dpi": 120}, spec)
+    _, dpi2, _ = film.from_record({"dpi": 120}, spec)
     assert dpi2 == 120                                    # an in-range dpi is kept verbatim
 
 def test_reprint_default_image_flag_is_strict_and_absent_means_legacy():
@@ -508,11 +506,11 @@ def test_reprint_default_image_flag_is_strict_and_absent_means_legacy():
     # `true` selects the new flatten-safe encode; absent (every pre-v1.11 film) and
     # any crafted value degrade to the legacy branch, so an old film's reprint stays
     # byte-identical (the additive contract applies to encoders, not just painters).
-    from app.main import _animation_from_manifest_or_422
+    from app import film
     spec = _spec(n_journeys=2)
     for anim, want in (({}, False), ({"default_image": True}, True),
                        ({"default_image": "yes"}, False), ({"default_image": 1}, False)):
-        _, _, flag = _animation_from_manifest_or_422(anim, spec)
+        _, _, flag = film.from_record(anim, spec)
         assert flag is want, anim
 
 def test_single_frame_film_degrades_to_a_static_poster():

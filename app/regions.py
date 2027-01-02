@@ -8,12 +8,13 @@ A Region bundles the three things the rest of the app needs together: the parsed
 config, a RegionGeo for coordinate math, and the on-disk directory render reads
 DEM/hydro from. Nothing here loads the DEM -- that stays a lazy read in render."""
 from __future__ import annotations
-import json, os
+import json, logging, os
 from pyproj import Transformer
 from app.geo import RegionGeo
 from app.spec import MAX_UPSAMPLE
 
 REGIONS_ROOT = "regions"
+log = logging.getLogger("tecopa.api")
 
 def _lonlat_bbox(crs: str, bounds: tuple) -> tuple:
     """Approximate lon/lat bounding box of a region from its CRS-metre bounds, by
@@ -83,6 +84,38 @@ class Region:
             out.update(ready=False, error=f"{type(ex).__name__}: {ex}")
         return out
 
+def _not_ready(report: dict) -> str:
+    """One humanized sentence per Region.readiness() failure. The prefix is a contract
+    the studio's truth line and the tests both read; keep it."""
+    rid = report.get("id", "?")
+    fix = " Run scripts/verify_regions.py, then Repair an orphaned DEM in docs/changing-things.md."
+    if not report.get("dem_present"):
+        return f"Plate {rid} can't render: its DEM is missing on this machine.{fix}"
+    if report.get("error"):
+        return (f"Plate {rid} can't render: its DEM could not be opened "
+                f"({report['error']}).{fix}")
+    if not report.get("crs_match", True):
+        return (f"Plate {rid} can't render: the DEM on disk is in a different CRS than "
+                f"region.json, so it is not the DEM this plate was built with.{fix}")
+    return (f"Plate {rid} can't render: the DEM on disk drifts "
+            f"{report.get('bounds_drift_m', 0.0):.2f} m from region.json, so it is not "
+            f"the DEM this plate was built with.{fix}")
+
+
+class PlateNotReadyError(Exception):
+    """The plate's elevation file is missing, or is not the one it was built with (HTTP 503).
+    There is no override: such a plate paints the wrong ground."""
+
+
+def ready(region: Region) -> Region:
+    """`region`, when it can render. It reads one file header, so it runs on every request."""
+    report = region.readiness()
+    if not report.get("ready"):
+        log.warning("event=plate.not_ready region=%s report=%s", region.id, report)
+        raise PlateNotReadyError(_not_ready(report))
+    return region
+
+
 def discover(root: str = REGIONS_ROOT) -> dict:
     """Map region_id -> Region for every regions/<id>/region.json present."""
     out: dict[str, Region] = {}
@@ -94,5 +127,5 @@ def discover(root: str = REGIONS_ROOT) -> dict:
     return out
 
 # NOTE: an earlier lon/lat-based detect_region()/contains_lonlat() pair was removed
-# as dead code (red-team): upload routing lives in main._best_region, which counts
+# as dead code (red-team): upload routing lives in app/upload.py, which counts
 # points in CRS space against true bounds rather than an approximate lon/lat bbox.

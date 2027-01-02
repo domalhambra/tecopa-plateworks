@@ -227,9 +227,9 @@ def test_concurrent_relief_passes_do_not_move_a_pixel(monkeypatch):
 
 def _padded_px(w_in, h_in, dpi=300):
     """The pixels of the window the relief works on: the sheet plus its margin."""
-    from app import render
+    from app import terrain
     w, h = round(w_in * dpi), round(h_in * dpi)
-    return (w + 2 * round(w * render.MARGIN_FRAC)) * (h + 2 * round(h * render.MARGIN_FRAC))
+    return (w + 2 * round(w * terrain.MARGIN_FRAC)) * (h + 2 * round(h * terrain.MARGIN_FRAC))
 
 def test_a_large_sheet_runs_two_relief_passes_at_once(monkeypatch):
     # After the memory trim the four passes at once are the peak of a final, so a
@@ -408,7 +408,7 @@ def test_in_place_is_refused_where_it_would_change_the_product():
     assert not relief._in_place_ok(np.ones((1, 1, 3), "float32"), light)   # would grow
 
 def test_a_deferred_land_cover_is_read_once_and_blends_the_same():
-    # render._paint_terrain hands the land cover over as a function, so the two
+    # terrain.paint hands the land cover over as a function, so the two
     # planes live only inside the blend. The function is called exactly once, and
     # the sheet is the one the planes themselves give.
     elev = synthetic_terrain()
@@ -423,7 +423,7 @@ def test_a_deferred_land_cover_is_read_once_and_blends_the_same():
     assert np.array_equal(eager, shaded_relief(elev, **_everything_on(biome=deferred)))
     assert calls == [1]
     # no land cover is None, from the caller or from the function (a plate with no
-    # landcover.tif: render._biome_layers returns None)
+    # landcover.tif: terrain.biome_layers returns None)
     plain = shaded_relief(elev, **_everything_on())
     assert not np.array_equal(plain, eager)
     assert np.array_equal(plain, shaded_relief(elev, **_everything_on(biome=None)))
@@ -657,19 +657,27 @@ def test_one_whole_array_step_gives_the_banded_sheet(monkeypatch):
     assert np.array_equal(banded, shaded_relief(elev, **kw))
 
 def test_contours_over_a_flat_colour_blend_as_the_whole_array_form():
-    # render._draw_contours bands its blend by the sheet's rows. A direct caller's
+    # contours.draw bands its blend by the sheet's rows. A direct caller's
     # sheet of one flat colour has one row, and the lines have the elevation's: the
     # blend must broadcast the colour, as the whole-array expression did, at a height
     # above a band and at one below it.
-    from app import render
+    from app import contours
+    from app.canvas import Canvas
+    from app.spec import CompositionSpec
     for h in DIRECT_H.values():
         yy, xx = np.mgrid[0:h, 0:120].astype("float32")
         elev = 1000.0 + 3.0 * xx + 40.0 * np.sin(yy / 20.0)
         colour = np.array([[[180, 172, 150]]], np.uint8)
         kept = colour.copy()
-        want = render._draw_contours(np.ascontiguousarray(np.broadcast_to(colour, (h, 120, 3))),
-                                     elev, dpi=96, ground_m_per_in=200.0)
-        got = render._draw_contours(colour, elev, dpi=96, ground_m_per_in=200.0)
+        w_in, h_in = 120 / 96, h / 96
+        crop = (0.0, 0.0, 200.0 * w_in, 200.0 * h_in)
+        spec = CompositionSpec(region_id="r", crs="EPSG:32610", crop=crop,
+                               print_w_in=w_in, print_h_in=h_in, native_resolution_m=10.0,
+                               tracks=[], hotspots=[])
+        canvas = Canvas(crop, 120, h, 96)
+        want = contours.draw(np.ascontiguousarray(np.broadcast_to(colour, (h, 120, 3))),
+                             elev, spec, canvas)
+        got = contours.draw(colour, elev, spec, canvas)
         assert (want != colour).any(), "no contour ink to blend"
         assert got.shape == want.shape and got.dtype == want.dtype
         assert np.array_equal(got, want) and np.array_equal(colour, kept)

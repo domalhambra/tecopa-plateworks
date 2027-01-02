@@ -1,5 +1,7 @@
 # The viewshed wash — Design
 
+> Removed on 2027-01-01 (docs/decisions.md). Kept as history.
+
 **Date:** 2026-11-01
 **Status:** Approved by Dom, 2026-11-01. Built, and merged on his word, 2026-11-02. The strength stays at the default of 0.6 until Dom names another.
 **Prototype:** the private page "Tecopa Feature Prototypes". It computed real viewsheds from six named summits on the Rifle–Aspen plate, outside the engine.

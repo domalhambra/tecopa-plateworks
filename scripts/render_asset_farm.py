@@ -49,9 +49,6 @@ produces, per region:
                         story-<n>.webp, journey-before/after.webp, edition-<n>.webp
                         and film.mp4. Refused, and skipped, for a region with no real
                         terrain record (invariant 11)
-  lightsweep.mp4        (--only lightsweep; slow) the turntable: the sun walks the
-                        azimuth circle and only the land relights -- the terrain itself
-                        reads as 3D
 
 A plate with a story in marketing/stories.toml renders every image with the plate's own
 `look` over the customer's (`_plate_spec`), so the page shows one look per plate. The
@@ -60,10 +57,9 @@ runs after `poster`, `journey` and `editions` and before `relief`, which reads i
 
 The rendered deliverables (poster, wallpapers, film, editions) go through the real final
 path (`provenance.build_final_spec` -> `render.rasterize` -> embedded manifest), so a
-full run doubles as an end-to-end smoke test of the engine's own outputs. The mockup,
-model, and lightsweep tiers are share-class and exercise none of that path: the mockups
-and the GLB restage an already-rendered final's pixels, and the lightsweep re-renders
-but carries no manifest.
+full run doubles as an end-to-end smoke test of the engine's own outputs. The mockup
+and model tiers are share-class and exercise none of that path: they restage an
+already-rendered final's pixels.
 
 One plate's whole story, in the order the exporter needs it (the real plates need their
 windows in marketing/stories.toml first; Task 7 of the Pick-a-plate plan sets them):
@@ -113,7 +109,7 @@ from app.regions import discover, Region
 from app.ingest import Track
 from app.density import hotspots
 from app.spec import CompositionSpec
-from app import render, provenance, timelapse, wallpaper
+from app import render, route, provenance, timelapse, wallpaper
 from app.orderspec import order_look
 from scripts.story_config import StoryError, story_for
 from scripts.track_network import PinError, load_network, network_tracks
@@ -129,8 +125,7 @@ NETWORK_CACHE = os.path.join("cache", "networks")
 # bare sunlit slope over the journeys). INK_BLOCK is the cell the mask is summed into.
 INK_TOL = 24
 INK_BLOCK = 32
-# What a plain run renders. lightsweep re-renders ~60 frames per region (minutes on
-# real DEMs), so it is opt-in via --only.
+# What a plain run renders.
 DEFAULT_TIERS = frozenset({"poster", "wallpapers", "film", "editions", "mockups",
                            "model", "detail", "coin", "relief", "stories", "journey"})
 # Tiers that restage already-rendered finals: no DEM, no tracks, so --only <these>
@@ -641,7 +636,7 @@ def _ink_window(img, cw, ch, block=INK_BLOCK, tol=INK_TOL):
     and lose it), row-band by row-band, then summed down into `block`-sized cells; the
     window scan runs over that coarse grid, so it is a few thousand adds, not millions.
     Candidate offsets are the grid pitch, clamped to keep the window inside the sheet."""
-    ink = np.array(render.TRACK_INK, np.int16)
+    ink = np.array(route.TRACK_INK, np.int16)
     w, h = img.size
     gw, gh = -(-w // block), -(-h // block)
     grid = np.zeros((gh, gw), np.int32)
@@ -802,13 +797,15 @@ def _sheet_dpi(spec: CompositionSpec, image_size: tuple) -> float:
 
 def _profile_strip(spec: CompositionSpec, image_size: tuple, dpi: float) -> tuple | None:
     """(x0, y0, x1, y1) in sheet pixels of the elevation-profile strip, from the
-    painter's own geometry (render._profile_rect, never a copy), or None when the spec
+    painter's own geometry (furniture.profile_rect, never a copy), or None when the spec
     draws no strip."""
-    from PIL import ImageDraw
+    from app import furniture
+    from app.canvas import Canvas
     if not spec.profile:
         return None
-    return tuple(render._profile_rect(spec, ImageDraw.Draw(Image.new("RGB", (1, 1))),
-                                      (0, 0, image_size[0], image_size[1]), dpi))
+    canvas = Canvas(spec.crop, image_size[0], image_size[1], dpi)
+    corner = furniture.stack(spec, canvas, canvas.box)
+    return tuple(furniture.profile_rect(spec, canvas, canvas.box, corner))
 
 
 def _stories(out_dir, region, story, dpi=None):
@@ -930,23 +927,6 @@ def _gate_index(prior: dict, rid: str, terrain: dict | None) -> dict:
     return _merge_index({rid: fresh}, prior)
 
 
-def _lightsweep(region, tracks, spots, out_dir):
-    """The turntable: the composition re-rendered around the azimuth circle (the
-    terrain itself reads as 3D -- only the light moves). Needs the DEM; minutes on
-    real terrain, which is why --quick skips it unless explicitly asked for."""
-    if not timelapse.MP4_AVAILABLE:
-        print("  ! lightsweep needs the share extra (pip install -r requirements-share.txt) — skipped")
-        return []
-    from scripts.render_lightsweep import TARGET_PX, sweep_mp4
-    spec = _plate_spec(region, tracks, spots)
-    dpi = TARGET_PX / max(spec.print_w_in, spec.print_h_in)
-    out = os.path.join(out_dir, "lightsweep.mp4")
-    data = sweep_mp4(spec, dpi, region.dir, region.cfg)  # encode fully first: the
-    with open(out, "wb") as f:                           # farm's slowest job must not
-        f.write(data)                                    # die into a 0-byte "asset"
-    return [out]
-
-
 # ---- driver ----
 
 def _ensure_dem(region: Region, allow_synthetic: bool) -> str | None:
@@ -1057,9 +1037,9 @@ def main():
                     help="wallpaper preset ids")
     ap.add_argument("--only", nargs="*",
                     choices=["poster", "wallpapers", "film", "editions",
-                             "mockups", "lightsweep", "model", "detail", "coin",
+                             "mockups", "model", "detail", "coin",
                              "relief", "stories", "journey"],
-                    help="render only these deliverables (default: all but lightsweep)")
+                    help="render only these deliverables (default: all)")
     ap.add_argument("--quick", action="store_true",
                     help="fast smoke: low dpi, no film (wiring check, not final quality)")
     ap.add_argument("--synthetic-dem", action="store_true",
@@ -1076,10 +1056,9 @@ def main():
     ids = args.regions or list(regions)
     want = set(args.only) if args.only else set(DEFAULT_TIERS)
     if args.quick:
-        # quick drops the slow renders -- unless they were EXPLICITLY asked for
-        for slow in ("film", "lightsweep"):
-            if not (args.only and slow in args.only):
-                want.discard(slow)
+        # quick drops the film, which is slow, unless it was EXPLICITLY asked for
+        if "film" not in (args.only or ()):
+            want.discard("film")
 
     index = {}
     idx_path = os.path.join(args.out, "index.json")
@@ -1167,9 +1146,6 @@ def main():
             if "relief" in want:
                 for p in _relief(out_dir, rid, _gate_index(prior, rid, terrain)):
                     print(f"  relief      web image  {p}"); made.append(p)
-            if "lightsweep" in want:
-                for p in _lightsweep(region, tracks, spots, out_dir):
-                    print(f"  lightsweep  {p}"); made.append(p)
         except Exception as ex:
             print(f"  ! {rid} failed: {type(ex).__name__}: {ex}")
             failed.append((rid, f"{type(ex).__name__}: {ex}"))

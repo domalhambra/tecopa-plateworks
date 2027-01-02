@@ -4,3 +4,5 @@
 pytest>=8.0
 pytest-xdist>=3.6    # parallel test runner (`pytest -n auto`) — CI's fast tier
 httpx>=0.27          # FastAPI TestClient
+ruff==0.17.8         # scripts/lint.sh: the lint rules in pyproject.toml
+mypy==2.5.0          # scripts/lint.sh: strict types

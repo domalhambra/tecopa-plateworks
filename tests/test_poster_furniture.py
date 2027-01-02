@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 from PIL import Image
 from app.spec import CompositionSpec
-from app import render
+from app import furniture, placenames
+from app.canvas import Box, Canvas
 
 
 def _spec(**kw):
@@ -25,19 +26,21 @@ def test_stats_line_is_deterministic_and_complete():
     line = np.array([[0.0, 0.0], [16093.44, 0.0]])           # exactly 10 miles
     s = _spec(tracks=[line, line.copy()],
               track_days=["2024-06-01", "2024-06-02"])
-    out = render._stats_line(s, dpi=96)
+    out = furniture.stats_line(s)
     assert out == "~1:130,000 · 2 DAYS · 20 MI", out
 
 
 def test_stats_line_omits_missing_parts():
     s = _spec()                                              # no tracks, no days
-    out = render._stats_line(s, dpi=96)
+    out = furniture.stats_line(s)
     assert out.startswith("~1:") and "DAY" not in out and "MI" not in out
 
 
 def test_title_block_draws_plate_and_caption():
     w = h = 500
-    img = render._draw_title_block(_blank(w, h), _spec(title_text="Eagle Lake"), w, h, dpi=96)
+    s = _spec(title_text="Eagle Lake")
+    canvas = Canvas(s.crop, w, h, 96)
+    img = furniture.draw_title_block(_blank(w, h), furniture.stack(s, canvas, canvas.box))
     out = np.asarray(img.convert("RGB"))
     # bottom-left corner region holds the cream plate with dark text on it
     corner = out[h - 120:h - 20, 20:260]
@@ -50,15 +53,18 @@ def test_title_block_draws_plate_and_caption():
 def test_empty_title_draws_nothing():
     w = h = 500
     base = np.asarray(_blank(w, h).convert("RGB")).copy()
-    img = render._draw_title_block(_blank(w, h), _spec(title_text=""), w, h, dpi=96)
+    s = _spec(title_text="")
+    canvas = Canvas(s.crop, w, h, 96)
+    img = furniture.draw_title_block(_blank(w, h), furniture.stack(s, canvas, canvas.box))
     assert np.array_equal(base, np.asarray(img.convert("RGB")))
 
 
 def test_keyline_frames_the_sheet():
     w = h = 500
-    img = render._draw_keyline(_blank(w, h), w, h, dpi=96)
+    canvas = Canvas((0.0, 0.0, 1.0, 1.0), w, h, 96)
+    img = furniture.draw_keyline(_blank(w, h), canvas, canvas.box)
     out = np.asarray(img.convert("RGB")).astype(int)
-    inset = round(render.KEYLINE_INSET_IN * 96)              # 24 px
+    inset = round(furniture.KEYLINE_INSET_IN * 96)           # 24 px
     # dark frame pixels along all four edges at the inset; interior untouched
     assert (out[inset, inset:w - inset].sum(axis=1) < 300).mean() > 0.9
     assert (out[h - 1 - inset, inset:w - inset].sum(axis=1) < 300).mean() > 0.9
@@ -70,33 +76,45 @@ def test_keyline_frames_the_sheet():
 # ---- v1.2 furniture: contours + compass ----
 
 def test_contour_interval_picks_conventional_steps():
+    from app import contours
     # ground_m_per_in ~ 0 isolates the local-relief cap: the range alone picks the step.
-    assert render._contour_interval(90, 0.0) == 5        # 18 lines
-    assert render._contour_interval(985, 0.0) == 50      # ~20 lines
-    assert render._contour_interval(3000, 0.0) == 200
-    assert render._contour_interval(60000, 0.0) == 2000  # beyond the table
+    assert contours.interval(90, 0.0) == 5        # 18 lines
+    assert contours.interval(985, 0.0) == 50      # ~20 lines
+    assert contours.interval(3000, 0.0) == 200
+    assert contours.interval(60000, 0.0) == 2000  # beyond the table
 
 
 def test_contour_interval_tracks_map_scale():
+    from app import contours
     # Dom: the interval must follow the zoom -- fine when zoomed into one valley, coarse
     # across a whole corridor -- so lines stay legible up close and don't mat when far.
     # Same terrain range (500 m), three zooms: the interval grows as the sheet zooms out.
-    zoomed_in = render._contour_interval(500, 200)     # ~0.2 km/in -> a single valley
-    mid = render._contour_interval(500, 800)           # ~0.8 km/in
-    zoomed_out = render._contour_interval(500, 4000)   # ~4 km/in -> a whole corridor
+    zoomed_in = contours.interval(500, 200)     # ~0.2 km/in -> a single valley
+    mid = contours.interval(500, 800)           # ~0.8 km/in
+    zoomed_out = contours.interval(500, 4000)   # ~4 km/in -> a whole corridor
     assert zoomed_in < mid < zoomed_out, (zoomed_in, mid, zoomed_out)
     assert (zoomed_in, mid, zoomed_out) == (20, 50, 200)
 
 
+def _contour_spec_and_canvas(w, h, dpi=96, ground_m_per_in=200.0):
+    from app.canvas import Canvas
+    w_in, h_in = w / dpi, h / dpi
+    span = ground_m_per_in * w_in
+    crop = (0.0, 0.0, span, span * h_in / w_in)
+    return _spec(crop=crop, print_w_in=w_in, print_h_in=h_in), Canvas(crop, w, h, dpi)
+
+
 def test_contours_draw_on_slope_not_on_flat():
+    from app import contours
     # a uniform slope gets evenly spaced ink lines; dead-flat ground gets none --
     # even when the flat sits EXACTLY on a contour level (the flood case).
     h = w = 200
     slope = np.tile(np.linspace(1000, 1500, w, dtype="float32"), (h, 1))
     flat = np.full((h, w), 1200.0, dtype="float32")     # exactly on a 50 m level
     base = np.full((h, w, 3), 180, np.uint8)
-    out_slope = render._draw_contours(base.copy(), slope, dpi=96, ground_m_per_in=200.0)
-    out_flat = render._draw_contours(base.copy(), flat, dpi=96, ground_m_per_in=200.0)
+    spec, canvas = _contour_spec_and_canvas(w, h)
+    out_slope = contours.draw(base.copy(), slope, spec, canvas)
+    out_flat = contours.draw(base.copy(), flat, spec, canvas)
     assert (out_slope != base).any(), "no contour ink on a slope"
     changed_cols = np.unique(np.where((out_slope != base).any(axis=2))[1])
     assert len(changed_cols) < w * 0.5, "contours shade the slope instead of lining it"
@@ -107,20 +125,20 @@ def test_contours_blend_the_same_at_any_band_size_and_leave_the_sheet_alone(monk
     # The contour blend runs in bands of rows in its own float buffer (the memory
     # trim). One band is the whole-array blend; short bands must give the same bytes,
     # and the sheet handed in is read, never written.
-    from app import relief
+    from app import contours, relief
     h, w = 300, 120
     yy, xx = np.mgrid[0:h, 0:w].astype("float32")
     elev = 1000.0 + 3.0 * xx + 40.0 * np.sin(yy / 20.0)
     rng = np.random.default_rng(5)
     sheet = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
     kept = sheet.copy()
+    spec, canvas = _contour_spec_and_canvas(w, h)
     monkeypatch.setattr(relief, "BAND_ROWS", 10 ** 9)
-    whole = render._draw_contours(sheet, elev, dpi=96, ground_m_per_in=200.0)
+    whole = contours.draw(sheet, elev, spec, canvas)
     assert (whole != sheet).any(), "no contour ink to blend"
     for rows in (1, 7, 256):
         monkeypatch.setattr(relief, "BAND_ROWS", rows)
-        assert np.array_equal(whole, render._draw_contours(sheet, elev, dpi=96,
-                                                           ground_m_per_in=200.0))
+        assert np.array_equal(whole, contours.draw(sheet, elev, spec, canvas))
     assert np.array_equal(sheet, kept)
 
 
@@ -133,11 +151,12 @@ def test_contours_off_by_default_in_spec():
 def test_compass_draws_above_title_block_and_toggles_off():
     w, h = 500, 600
     spec = _spec(title_text="Eagle Lake", print_w_in=10, print_h_in=12)
-    img = render._draw_compass(_blank(w, h), spec, w, h, dpi=96)
+    canvas = Canvas(spec.crop, w, h, 96)
+    img = furniture.draw_compass(_blank(w, h), furniture.stack(spec, canvas, canvas.box))
     out = np.asarray(img.convert("RGB")).astype(int)
-    fdpi = 96 * render._furniture_scale(spec)      # furniture scales with the sheet
-    inset = round(render.TITLE_INSET_IN * fdpi)
-    R = render.COMPASS_DIAMETER_IN * fdpi / 2
+    fdpi = 96 * furniture.scale(spec)               # furniture scales with the sheet
+    inset = round(furniture.TITLE_INSET_IN * fdpi)
+    R = furniture.COMPASS_DIAMETER_IN * fdpi / 2
     cx = int(inset + R)
     band = out[h - inset - 260:h - inset - 20, max(0, cx - 60):cx + 60]
     dark = (band.sum(axis=2) < 260).sum()                # umber half-points / ring
@@ -146,7 +165,9 @@ def test_compass_draws_above_title_block_and_toggles_off():
     assert paper > 100, "no paper ground/halves at bottom-left"
     # toggled off -> untouched sheet
     base = np.asarray(_blank(w, h).convert("RGB"))
-    off = render._draw_compass(_blank(w, h), _spec(compass=False), w, h, dpi=96)
+    s_off = _spec(compass=False)
+    c_off = Canvas(s_off.crop, w, h, 96)
+    off = furniture.draw_compass(_blank(w, h), furniture.stack(s_off, c_off, c_off.box))
     assert np.array_equal(base, np.asarray(off.convert("RGB")))
 
 
@@ -154,7 +175,7 @@ def test_compass_draws_above_title_block_and_toggles_off():
 # compass/cartouche, but the scale bar keeps telling the truth ----
 
 def _scale(w, h, **kw):
-    return render._furniture_scale(_spec(print_w_in=w, print_h_in=h, **kw))
+    return furniture.scale(_spec(print_w_in=w, print_h_in=h, **kw))
 
 
 def test_furniture_scale_tracks_sheet_size():
@@ -169,13 +190,12 @@ def test_furniture_scale_tracks_sheet_size():
 
 
 def test_cartouche_and_compass_grow_with_print_size():
-    from PIL import ImageDraw
-    d = ImageDraw.Draw(_blank(100, 100), "RGBA")
     small = _spec(title_text="Eagle Lake", print_w_in=18, print_h_in=24)
     large = _spec(title_text="Eagle Lake", print_w_in=24, print_h_in=36)
-    ms = render._title_block_metrics(small, d, dpi=96)
-    ml = render._title_block_metrics(large, d, dpi=96)
-    assert ml["bh"] > ms["bh"] * 1.2 and ml["tw"] > ms["tw"] * 1.2
+    cs, cl = Canvas.of(small, 96), Canvas.of(large, 96)
+    ms = furniture.stack(small, cs, cs.box).cartouche
+    ml = furniture.stack(large, cl, cl.box).cartouche
+    assert ml.box.height > ms.box.height * 1.2 and ml.title.width > ms.title.width * 1.2
 
 
 def test_furniture_slider_multiplies_the_auto_scale():
@@ -194,7 +214,7 @@ def test_scale_bar_stays_truthful_when_furniture_scales():
     s = _spec(print_w_in=18, print_h_in=24)
     gpp = (s.crop[2] - s.crop[0]) / (s.print_w_in * 96)
     for fs in (1.0, 1.41, 2.0):
-        miles, px = render._scale_bar_miles(s, 96, fs)
+        miles, px = furniture.scale_bar_miles(s, 96, fs)
         assert abs(px - miles * 1609.344 / gpp) < 1e-6
 
 
@@ -203,16 +223,16 @@ def test_scale_bar_stays_truthful_when_furniture_scales():
 def _painted(spec, w, h, dpi):
     """Boolean mask of every pixel the cartouche and compass paint on a clear sheet."""
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    img = render._draw_title_block(img, spec, w, h, dpi)
-    img = render._draw_compass(img, spec, w, h, dpi)
+    canvas = Canvas(spec.crop, w, h, dpi)
+    corner = furniture.stack(spec, canvas, Box(0, 0, w, h))
+    img = furniture.draw_title_block(img, corner)
+    img = furniture.draw_compass(img, corner)
     return np.asarray(img)[..., 3] > 0
 
 
 def _kept_out(spec, w, h, dpi):
-    from PIL import ImageDraw
-    d = ImageDraw.Draw(Image.new("RGBA", (w, h)))
     mask = np.zeros((h, w), bool)
-    for x0, y0, x1, y1 in render._label_keepout(spec, d, w, h, dpi):
+    for x0, y0, x1, y1 in placenames.sheet_keepout(spec, Canvas.of(spec, dpi), Canvas.of(spec, dpi).box):
         mask[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = True
     return mask
 
@@ -248,15 +268,15 @@ def test_label_keepout_does_not_blot_the_sheet_beyond_the_stack():
 def test_the_two_sheets_on_the_menu_set_the_furniture_scale():
     """The menu is 17 x 22 and 11 x 17 (decisions, 2026-10-10). The large sheet is
     the design size. The small sheet stops at the floor."""
-    assert render.FURNITURE_BASE_IN2 == 17.0 * 22.0
-    assert render._furniture_scale(_spec(print_w_in=17, print_h_in=22)) == 1.0
-    assert render._furniture_scale(_spec(print_w_in=22, print_h_in=17)) == 1.0
-    assert render._furniture_scale(_spec(print_w_in=11, print_h_in=17)) == pytest.approx(0.80)
-    assert render.FURNITURE_SCALE_MIN == 0.80 and render.FURNITURE_SCALE_MAX == 2.0
+    assert furniture.FURNITURE_BASE_IN2 == 17.0 * 22.0
+    assert furniture.scale(_spec(print_w_in=17, print_h_in=22)) == 1.0
+    assert furniture.scale(_spec(print_w_in=22, print_h_in=17)) == 1.0
+    assert furniture.scale(_spec(print_w_in=11, print_h_in=17)) == pytest.approx(0.80)
+    assert furniture.FURNITURE_SCALE_MIN == 0.80 and furniture.FURNITURE_SCALE_MAX == 2.0
 
 
 def test_the_smallest_furniture_text_on_the_smallest_sheet_is_six_points():
     """The credit line is the smallest furniture text: label_pt x 0.62. At the floor
     it must still be legible on paper."""
     spec = _spec(print_w_in=11, print_h_in=17)
-    assert spec.label_pt * 0.62 * render._furniture_scale(spec) >= 6.0
+    assert spec.label_pt * 0.62 * furniture.scale(spec) >= 6.0

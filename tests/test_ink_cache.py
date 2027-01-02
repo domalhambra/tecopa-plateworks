@@ -1,5 +1,5 @@
 # tests/test_ink_cache.py
-"""The route-ink cache: the seam, the sparse packing, the key, and cached-vs-cold
+"""The route-ink cache: the strands it stores, the key, and cached-vs-cold
 pixel equality.
 
 With terrain served from the base cache, the route ink is what is left of a warm knob --
@@ -20,7 +20,8 @@ import dataclasses
 import numpy as np
 import pytest
 
-from app import basecache, render
+from app import basecache, cachekeys, render, route, terrain
+from app.canvas import Canvas
 from app.spec import CompositionSpec
 from tests.test_base_cache import REGION_DIR, _cfg, _live_spec, _perturb
 
@@ -46,18 +47,16 @@ def _spec(n_journeys=3, share_day=False, **kw):
     return dataclasses.replace(s, tracks=tracks, track_days=days)
 
 
-def _layers(spec, ctx=None):
-    return list(render._ink_layers(spec, *spec.pixel_size(DPI), DPI,
-                                   render._journey_groups(spec), ctx=ctx,
-                                   track_colors=render._track_color_arrays(
-                                       spec, REGION_DIR, _cfg())))
+def _layers(spec):
+    return route.strands(spec, Canvas.of(spec, DPI), route.journeys(spec),
+                         route.track_colours(spec, REGION_DIR, _cfg()))
 
 
 def _same_layers(a, b):
     if len(a) != len(b):
         return False
     for x, y in zip(a, b):
-        for name in ("cas", "op", "gf", "ink"):
+        for name in ("at", "ink", "grain", "casing", "colour"):
             u, v = getattr(x, name), getattr(y, name)
             if (u is None) != (v is None):
                 return False
@@ -66,61 +65,29 @@ def _same_layers(a, b):
     return True
 
 
-# ---- the sparse packing ------------------------------------------------------------
+# ---- what is stored ----------------------------------------------------------------
 
-@pytest.mark.parametrize("kw", [{}, {"track_halo": 0.0}, {"track_color_by": "elevation"}],
-                         ids=["plain", "no_halo", "colour_field"])
-def test_packing_a_layer_and_expanding_it_composites_identically(kw):
-    """The packing claim, stated as what actually matters.
-
-    A layer is stored on its SUPPORT -- the pixels where the casing or ink coverage is
-    non-zero, ~1% of a poster after the feather blur. `cas` and `op` round-trip exactly
-    (that is how the support is defined). `gf` and the colour field do NOT: off the
-    support they come back as 0 instead of their original values. That is sound rather
-    than lucky, because both are only ever multiplied by an `op` that is exactly 0
-    there -- so the assertion to make is on the COMPOSITE, not on the arrays."""
-    spec = _spec(**kw)
-    layer = _layers(spec)[0]
-    packed = render._ink_pack(layer)
-    back = render._ink_unpack(packed)
-
-    assert np.array_equal(back.op, layer.op), "the ink opacity must round-trip exactly"
-    if layer.cas is not None:
-        assert np.array_equal(back.cas, layer.cas), "the casing must round-trip exactly"
-
-    rng = np.random.default_rng(3)
-    img = rng.random((*layer.shape, 3), dtype=np.float32)
-    assert np.array_equal(render._composite_ink_layer(img.copy(), spec, back),
-                          render._composite_ink_layer(img.copy(), spec, layer))
+def test_a_strand_is_stored_only_where_it_has_ink():
+    """A route is a hairline, about 1% of a sheet. If a change ever made the strands dense,
+    the cache would hold a few compositions instead of a few hundred."""
+    spec = _spec()
+    width, height = spec.pixel_size(DPI)
+    strand = _layers(spec)[0]
+    assert 0 < strand.at.size < width * height / 20
+    assert strand.nbytes < strand.ink.itemsize * width * height
 
 
-def test_the_support_really_is_sparse():
-    """The measurement the storage format rests on: a route ribbon is a hairline. If a
-    change ever made the rasters dense, packing would cost MORE than storing them
-    outright and this test is where that shows up."""
-    layer = _layers(_spec())[0]
-    packed = render._ink_pack(layer)
-    dense = layer.op.nbytes + layer.gf.nbytes + layer.cas.nbytes
-    assert render._ink_pack_bytes(packed) < dense / 4, (
-        "the packed layer is no longer much smaller than the dense one -- re-derive "
-        "whether the support is still worth indexing")
-
-
-def test_a_packed_layer_is_read_only():
-    """The base cache's `_freeze` tripwire, same reasoning: nothing writes to a packed
-    layer today (`_ink_unpack` scatters into fresh arrays), so freezing costs nothing
-    and turns a future in-place write from a silently poisoned cache into an
-    exception."""
-    packed = render._ink_pack(_layers(_spec())[0])
-    for arr in packed[1:]:
-        if arr is not None:
-            assert not arr.flags.writeable
+def test_a_strand_is_read_only():
+    """The cache hands one strand to many renders: a write must raise, never poison it."""
+    strand = _layers(_spec(track_color_by="elevation"))[0]
+    for array in (strand.at, strand.ink, strand.grain, strand.casing, strand.colour):
+        assert not array.flags.writeable
 
 
 # ---- the key and its mask contract -------------------------------------------------
 
 def _key(spec, dpi=DPI):
-    return render.ink_cache_key(spec, dpi, REGION_DIR, _cfg())
+    return cachekeys.ink(spec, dpi, terrain.Plate(REGION_DIR, _cfg()))
 
 
 def test_every_unmasked_spec_field_changes_the_ink_key():
@@ -130,7 +97,7 @@ def test_every_unmasked_spec_field_changes_the_ink_key():
     stale route under a fresh sheet."""
     base = _spec()
     key = _key(base)
-    masked = set(render.INK_KEY_MASK_ALWAYS)
+    masked = set(cachekeys.OFF_THE_ROUTE)
     for f in dataclasses.fields(CompositionSpec):
         alt = _perturb(base, f.name)
         if f.name in masked:
@@ -142,13 +109,11 @@ def test_every_unmasked_spec_field_changes_the_ink_key():
 
 
 def test_the_terrain_knobs_reach_the_ink_key_through_the_base_key():
-    """The ink layer is not terrain-free: under High relief every coverage raster is
-    warped through the oblique context, which is a pure function of the terrain. Folding
-    the base key in covers that -- and the crop, the dpi and the plate -- in one move,
-    and it is the safe direction anyway (a terrain knob is a base miss, so the render is
-    slow regardless of what the ink cache does)."""
+    """Folding the base key in covers the crop, the dpi and the plate in one move. It is
+    the safe direction: a terrain knob is a base miss, so the render is slow regardless
+    of what the ink cache does."""
     s = _spec()
-    for field in ("shadow_strength", "oblique", "contours"):
+    for field in ("shadow_strength", "contours"):
         assert _key(_perturb(s, field)) != _key(s), f"{field} must reach the ink key"
     assert _key(s, dpi=96) != _key(s, dpi=200)
 
@@ -162,10 +127,9 @@ def test_the_halo_is_keyed_on_whether_it_is_zero_not_on_its_value():
 
 
 @pytest.mark.parametrize("name", sorted(_MASK_INK_CASES := {
-    "flat": {"oblique": 0.0},
-    "oblique": {"oblique": 0.5},
-    "weave": {"oblique": 0.0, "track_weave": True},
-    "colour": {"oblique": 0.0, "track_color_by": "elevation"},
+    "flat": {},
+    "weave": {"track_weave": True},
+    "colour": {"track_color_by": "elevation"},
 }))
 def test_every_masked_field_leaves_the_ink_byte_identical(name):
     """The mask's real safety claim, tested against the painter rather than itself.
@@ -175,14 +139,11 @@ def test_every_masked_field_leaves_the_ink_byte_identical(name):
     every raster must be unmoved. A wrong entry here is a stale route under a fresh
     sheet -- a proof that stopped predicting the print."""
     spec = _spec(**_MASK_INK_CASES[name])
-    ctx = None
-    if spec.oblique:
-        _, ctx, _ = render._paint_terrain(spec, DPI, REGION_DIR, _cfg())
-    want = _layers(spec, ctx)
-    for field in render.INK_KEY_MASK_ALWAYS:
-        assert _same_layers(_layers(_perturb(spec, field), ctx), want), (
+    want = _layers(spec)
+    for field in cachekeys.OFF_THE_ROUTE:
+        assert _same_layers(_layers(_perturb(spec, field)), want), (
             f"{field} is masked but MOVES THE ROUTE INK -- the cache would serve a "
-            f"stale layer for it. Remove it from INK_KEY_MASK_ALWAYS.")
+            f"stale layer for it. Remove it from cachekeys.OFF_THE_ROUTE.")
 
 
 def test_the_route_fields_left_in_the_key_really_do_move_the_ink():
@@ -193,12 +154,12 @@ def test_the_route_fields_left_in_the_key_really_do_move_the_ink():
     want = _layers(spec)
     for field in ("track_rgb", "track_color_by", "track_weave", "tracks",
                   "track_days", "track_width_pt"):
-        assert field not in render.INK_KEY_MASK_ALWAYS
+        assert field not in cachekeys.OFF_THE_ROUTE
         if field == "track_rgb":            # only reaches the layer through the field
             spec_c = _spec(track_color_by="elevation")
             assert not _same_layers(_layers(_perturb(spec_c, field)), _layers(spec_c))
             continue
-        assert not _same_layers(_layers(_perturb(spec, field), None), want), (
+        assert not _same_layers(_layers(_perturb(spec, field)), want), (
             f"{field} is in the ink key but does not move the ink -- it could be masked")
 
 
@@ -207,8 +168,6 @@ def test_the_route_fields_left_in_the_key_really_do_move_the_ink():
 INK_MATRIX = {
     "plain": {},
     "weave": {"track_weave": True},
-    "oblique": {"oblique": 0.5},
-    "oblique_weave": {"oblique": 0.5, "track_weave": True},
     "colour": {"track_color_by": "elevation"},
     "no_halo": {"track_halo": 0.0},
     "one_journey": {"n_journeys": 1},
@@ -294,30 +253,12 @@ def test_a_disabled_cache_is_the_pre_cache_path():
     assert off.stats()["entries"] == 0
 
 
-def test_a_time_lapse_prefix_is_never_cached():
-    """A film frame inks a PREFIX of the journeys, and that subset is not derivable from
-    the spec -- so it cannot be in the key. Refusing to cache it keeps that true by
-    construction rather than by convention (the `hydro is not None` precedent in
-    `_base_layer`). Nothing passes both today; this is the guard if something ever does.
-    """
-    spec = _spec()
-    ink = basecache.BaseCache(400_000_000)
-    w, h = spec.pixel_size(DPI)
-    flat = np.full((h, w, 3), 200, np.uint8)
-    groups = render._journey_groups(spec)
-    a = render._ink_tracks(flat, spec, w, h, DPI, groups=groups[:1], ink_cache=ink,
-                           ink_key="k")
-    b = render._ink_tracks(flat, spec, w, h, DPI, groups=groups[:1])
-    assert np.array_equal(a, b)
-    assert ink.stats()["entries"] == 0, "a prefix must never be stored"
-
-
 def test_the_final_path_does_not_use_the_cache():
     """A final renders at 300 dpi -- a different key, so it could never hit -- and the
     forever-contract is easier to keep if the final simply has no cache in it at all."""
     import inspect
-    from app import main as main_mod
-    assert "ink_cache" not in inspect.getsource(main_mod._render_to_blob)
+    from app import delivery
+    assert "ink_cache" not in inspect.getsource(delivery.final)
 
 
 def test_the_default_budget_holds_a_long_chronicle_at_both_proof_tiers():
